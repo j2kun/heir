@@ -27,6 +27,7 @@
 #include "lib/Dialect/Comb/IR/CombDialect.h"
 #include "lib/Dialect/Debug/IR/DebugDialect.h"
 #include "lib/Dialect/Debug/Transforms/Passes.h"
+#include "lib/Dialect/GarbledCircuit/IR/GarbledCircuitDialect.h"
 #include "lib/Dialect/HEIRInterfaces.h"
 #include "lib/Dialect/Jaxite/IR/JaxiteDialect.h"
 #include "lib/Dialect/JaxiteWord/IR/JaxiteWordDialect.h"
@@ -43,6 +44,7 @@
 #include "lib/Dialect/Lattigo/IR/LattigoDialect.h"
 #include "lib/Dialect/Lattigo/Transforms/BufferizableOpInterfaceImpl.h"
 #include "lib/Dialect/Lattigo/Transforms/Passes.h"
+#include "lib/Dialect/MPC/IR/MPCDialect.h"
 #include "lib/Dialect/MathExt/IR/MathExtDialect.h"
 #include "lib/Dialect/Mgmt/IR/MgmtDialect.h"
 #include "lib/Dialect/Mgmt/Transforms/Passes.h"
@@ -82,6 +84,7 @@
 #include "lib/Dialect/Secret/IR/SecretDialect.h"
 #include "lib/Dialect/Secret/Transforms/BufferizableOpInterfaceImpl.h"
 #include "lib/Dialect/Secret/Transforms/Passes.h"
+#include "lib/Dialect/SecretSharing/IR/SecretSharingDialect.h"
 #include "lib/Dialect/TensorExt/Conversions/TensorExtToTensor/TensorExtToTensor.h"
 #include "lib/Dialect/TensorExt/IR/TensorExtDialect.h"
 #include "lib/Dialect/TensorExt/Transforms/Passes.h"
@@ -272,6 +275,7 @@ int main(int argc, char** argv) {
   registry.insert<cheddar_gpu::CheddarGPUDialect>();
   registry.insert<comb::CombDialect>();
   registry.insert<debug::DebugDialect>();
+  registry.insert<garbled_circuit::GarbledCircuitDialect>();
   registry.insert<jaxite::JaxiteDialect>();
   registry.insert<jaxiteword::JaxiteWordDialect>();
   registry.insert<kernel::KernelDialect>();
@@ -279,6 +283,7 @@ int main(int argc, char** argv) {
   registry.insert<lattigo::LattigoDialect>();
   registry.insert<lwe::LWEDialect>();
   registry.insert<mgmt::MgmtDialect>();
+  registry.insert<mpc::MPCDialect>();
   registry.insert<random::RandomDialect>();
   registry.insert<orion::OrionDialect>();
   registry.insert<openfhe::OpenfheDialect>();
@@ -287,6 +292,7 @@ int main(int argc, char** argv) {
   registry.insert<rns::RNSDialect>();
   registry.insert<rotom::RotomDialect>();
   registry.insert<secret::SecretDialect>();
+  registry.insert<secret_sharing::SecretSharingDialect>();
   registry.insert<tensor_ext::TensorExtDialect>();
   registry.insert<tfhe_rust::TfheRustDialect>();
   registry.insert<tfhe_rust_bool::TfheRustBoolDialect>();

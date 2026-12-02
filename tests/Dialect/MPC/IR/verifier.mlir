@@ -1,0 +1,158 @@
+// RUN: heir-opt --verify-diagnostics --split-input-file %s
+
+//===----------------------------------------------------------------------===//
+// mpc.convert
+//===----------------------------------------------------------------------===//
+
+func.func @convert_changes_cleartext_type(%x: !secret_sharing.additive<i32>) -> !garbled_circuit.wires<i1> {
+  // expected-error@+1 {{'mpc.convert' op requires input and output to represent the same cleartext type, but '!secret_sharing.additive<i32>' represents 'i32' and '!garbled_circuit.wires<i1>' represents 'i1'}}
+  %0 = mpc.convert %x : !secret_sharing.additive<i32> to !garbled_circuit.wires<i1>
+  return %0 : !garbled_circuit.wires<i1>
+}
+
+// -----
+
+func.func @convert_from_cleartext(%x: i32) -> !garbled_circuit.wires<i32> {
+  // expected-error@+1 {{'mpc.convert' op operand #0 must be MPCTypeInterface instance, but got 'i32'}}
+  %0 = mpc.convert %x : i32 to !garbled_circuit.wires<i32>
+  return %0 : !garbled_circuit.wires<i32>
+}
+
+// -----
+
+func.func @convert_to_cleartext(%x: !garbled_circuit.wires<i32>) -> i32 {
+  // expected-error@+1 {{'mpc.convert' op result #0 must be MPCTypeInterface instance, but got 'i32'}}
+  %0 = mpc.convert %x : !garbled_circuit.wires<i32> to i32
+  return %0 : i32
+}
+
+// -----
+
+//===----------------------------------------------------------------------===//
+// mpc.kernel and mpc.yield
+//===----------------------------------------------------------------------===//
+
+mpc.kernel @yield_wrong_type(%a: !secret_sharing.additive<i32>) -> !garbled_circuit.wires<i32> {
+  // expected-error@+1 {{'mpc.yield' op yields values of types ('!secret_sharing.additive<i32>'), but the enclosing kernel '@yield_wrong_type' returns ('!garbled_circuit.wires<i32>')}}
+  mpc.yield %a : !secret_sharing.additive<i32>
+}
+
+// -----
+
+mpc.kernel @yield_wrong_count(%a: !secret_sharing.additive<i32>) -> !secret_sharing.additive<i32> {
+  // expected-error@+1 {{'mpc.yield' op yields values of types ('!secret_sharing.additive<i32>', '!secret_sharing.additive<i32>'), but the enclosing kernel '@yield_wrong_count' returns ('!secret_sharing.additive<i32>')}}
+  mpc.yield %a, %a : !secret_sharing.additive<i32>, !secret_sharing.additive<i32>
+}
+
+// -----
+
+// The terminator may only be left out of a kernel with no results.
+// expected-error@+1 {{'mpc.yield' op yields values of types (), but the enclosing kernel '@yield_left_out' returns ('!secret_sharing.additive<i32>')}}
+mpc.kernel @yield_left_out(%a: !secret_sharing.additive<i32>) -> !secret_sharing.additive<i32> {
+}
+
+// -----
+
+func.func @yield_outside_kernel() {
+  // expected-error@+1 {{'mpc.yield' op expects parent op 'mpc.kernel'}}
+  mpc.yield
+}
+
+// -----
+
+func.func @kernel_inside_function() {
+  // expected-error@+1 {{'mpc.kernel' op expects parent op 'builtin.module'}}
+  mpc.kernel @nested() {
+  }
+  return
+}
+
+// -----
+
+// expected-error@+1 {{'mpc.kernel' op has block arguments of types ('i64'), but its type declares arguments of types ('i32')}}
+"mpc.kernel"() <{function_type = (i32) -> (), sym_name = "block_argument_type"}> ({
+^bb0(%a: i64):
+  "mpc.yield"() : () -> ()
+}) : () -> ()
+
+// -----
+
+// expected-error@+1 {{'mpc.kernel' op has block arguments of types (), but its type declares arguments of types ('i32')}}
+"mpc.kernel"() <{function_type = (i32) -> (), sym_name = "block_argument_count"}> ({
+  "mpc.yield"() : () -> ()
+}) : () -> ()
+
+// -----
+
+//===----------------------------------------------------------------------===//
+// The mpc.kernel attribute
+//===----------------------------------------------------------------------===//
+
+mpc.kernel @mul_shared(%lhs: !secret_sharing.additive<i32>, %rhs: !secret_sharing.additive<i32>) -> !secret_sharing.additive<i32> {
+  %0 = secret_sharing.mul %lhs, %rhs : !secret_sharing.additive<i32>
+  mpc.yield %0 : !secret_sharing.additive<i32>
+}
+
+func.func @pin_is_a_plain_symbol_reference(%a: i32, %b: i32) -> i32 {
+  // expected-error@+1 {{'arith.muli' op expects the 'mpc.kernel' attribute to be of the form #mpc.kernel<@kernel_name>, but found @mul_shared}}
+  %0 = arith.muli %a, %b {mpc.kernel = @mul_shared} : i32
+  return %0 : i32
+}
+
+// -----
+
+func.func @pin_to_missing_kernel(%a: i32, %b: i32) -> i32 {
+  // expected-error@+1 {{'arith.muli' op is pinned to '@missing', which does not name an mpc.kernel in the enclosing module}}
+  %0 = arith.muli %a, %b {mpc.kernel = #mpc.kernel<@missing>} : i32
+  return %0 : i32
+}
+
+// -----
+
+func.func @pin_to_function(%a: i32, %b: i32) -> i32 {
+  // expected-error@+1 {{'arith.muli' op is pinned to '@pin_to_function', which does not name an mpc.kernel in the enclosing module}}
+  %0 = arith.muli %a, %b {mpc.kernel = #mpc.kernel<@pin_to_function>} : i32
+  return %0 : i32
+}
+
+// -----
+
+// expected-note@+1 {{kernel defined here}}
+mpc.kernel @mul_shared(%lhs: !secret_sharing.additive<i32>, %rhs: !secret_sharing.additive<i32>) -> !secret_sharing.additive<i32> {
+  %0 = secret_sharing.mul %lhs, %rhs : !secret_sharing.additive<i32>
+  mpc.yield %0 : !secret_sharing.additive<i32>
+}
+
+func.func @pin_operand_count(%condition: i1, %a: i32, %b: i32) -> i32 {
+  // expected-error@+1 {{'arith.select' op has 3 operand(s) and 1 result(s), but is pinned to kernel '@mul_shared' of type '(!secret_sharing.additive<i32>, !secret_sharing.additive<i32>) -> !secret_sharing.additive<i32>'}}
+  %0 = arith.select %condition, %a, %b {mpc.kernel = #mpc.kernel<@mul_shared>} : i32
+  return %0 : i32
+}
+
+// -----
+
+// expected-note@+1 {{kernel defined here}}
+mpc.kernel @mul_shared(%lhs: !secret_sharing.additive<i32>, %rhs: !secret_sharing.additive<i32>) -> !secret_sharing.additive<i32> {
+  %0 = secret_sharing.mul %lhs, %rhs : !secret_sharing.additive<i32>
+  mpc.yield %0 : !secret_sharing.additive<i32>
+}
+
+func.func @pin_operand_type(%a: i16, %b: i16) -> i16 {
+  // expected-error@+1 {{'arith.muli' op has operand #0 of type 'i16', but kernel '@mul_shared' takes its argument #0 as '!secret_sharing.additive<i32>', which is neither that type nor an MPC type representing it}}
+  %0 = arith.muli %a, %b {mpc.kernel = #mpc.kernel<@mul_shared>} : i16
+  return %0 : i16
+}
+
+// -----
+
+// expected-note@+1 {{kernel defined here}}
+mpc.kernel @mul_shared(%lhs: !secret_sharing.additive<i32>, %rhs: !secret_sharing.additive<i32>) -> !secret_sharing.additive<i32> {
+  %0 = secret_sharing.mul %lhs, %rhs : !secret_sharing.additive<i32>
+  mpc.yield %0 : !secret_sharing.additive<i32>
+}
+
+func.func @pin_result_type(%a: i32, %b: i32) -> i1 {
+  // expected-error@+1 {{'arith.cmpi' op has result #0 of type 'i1', but kernel '@mul_shared' returns its result #0 as '!secret_sharing.additive<i32>', which is neither that type nor an MPC type representing it}}
+  %0 = arith.cmpi ult, %a, %b {mpc.kernel = #mpc.kernel<@mul_shared>} : i32
+  return %0 : i1
+}
