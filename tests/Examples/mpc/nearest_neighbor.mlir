@@ -1,5 +1,7 @@
 // RUN: heir-opt %s | FileCheck %s
 // RUN: heir-opt --wrap-generic %s | FileCheck %s --check-prefix=GENERIC
+// RUN: heir-opt --mpc-partition %s | FileCheck %s --check-prefix=PARTITION
+// RUN: heir-opt --wrap-generic --mpc-partition %s | FileCheck %s --check-prefix=PARTITION
 
 // An example of a user choosing the MPC scheme that implements individual ops.
 //
@@ -24,9 +26,10 @@
 // circuit. The subtractions and additions are not pinned, which leaves the
 // choice of their scheme to the compiler.
 //
-// No pass applies the kernels yet. This file is only checked to parse and
-// verify. nearest_neighbor_mixed.mlir shows, written by hand, the program
-// that applying the kernels should produce.
+// Running `--mpc-partition` (directly or after `--wrap-generic`) solves the
+// scheme-selection ILP for the unpinned ops, respects the pinned kernels, and
+// lowers the function to the mixed-protocol form shown in
+// nearest_neighbor_mixed.mlir.
 
 !additive = !secret_sharing.additive<i32>
 !wires = !garbled_circuit.wires<i32>
@@ -99,3 +102,23 @@ func.func @nearest_neighbor(
 // GENERIC: arith.cmpi ult, %{{.*}}, %{{.*}} {mpc.kernel = #mpc.kernel<@less_than_garbled>} : i32
 // GENERIC: arith.select %{{.*}}, %{{.*}}, %{{.*}} {mpc.kernel = #mpc.kernel<@select_garbled>} : i32
 // GENERIC: secret.yield
+
+// Running `--mpc-partition` produces the mixed-protocol program: distance
+// arithmetic in additive secret sharing, two conversions into garbled wires,
+// and comparison/selection in garbled circuits.
+// PARTITION: func.func @nearest_neighbor(%[[qx:.*]]: !additive_i32, %[[qy:.*]]: !additive_i32, %[[x0:.*]]: !additive_i32, %[[y0:.*]]: !additive_i32, %[[l0:.*]]: !wires_i32, %[[x1:.*]]: !additive_i32, %[[y1:.*]]: !additive_i32, %[[l1:.*]]: !wires_i32) -> !wires_i32
+// PARTITION-NEXT: %[[dx0:.*]] = secret_sharing.sub %[[qx]], %[[x0]] : !additive_i32
+// PARTITION-NEXT: %[[dy0:.*]] = secret_sharing.sub %[[qy]], %[[y0]] : !additive_i32
+// PARTITION-NEXT: %[[dx0_sq:.*]] = secret_sharing.mul %[[dx0]], %[[dx0]] : !additive_i32
+// PARTITION-NEXT: %[[dy0_sq:.*]] = secret_sharing.mul %[[dy0]], %[[dy0]] : !additive_i32
+// PARTITION-NEXT: %[[d0:.*]] = secret_sharing.add %[[dx0_sq]], %[[dy0_sq]] : !additive_i32
+// PARTITION-NEXT: %[[dx1:.*]] = secret_sharing.sub %[[qx]], %[[x1]] : !additive_i32
+// PARTITION-NEXT: %[[dy1:.*]] = secret_sharing.sub %[[qy]], %[[y1]] : !additive_i32
+// PARTITION-NEXT: %[[dx1_sq:.*]] = secret_sharing.mul %[[dx1]], %[[dx1]] : !additive_i32
+// PARTITION-NEXT: %[[dy1_sq:.*]] = secret_sharing.mul %[[dy1]], %[[dy1]] : !additive_i32
+// PARTITION-NEXT: %[[d1:.*]] = secret_sharing.add %[[dx1_sq]], %[[dy1_sq]] : !additive_i32
+// PARTITION-NEXT: %[[d0_w:.*]] = mpc.convert %[[d0]] : !additive_i32 to !wires_i32
+// PARTITION-NEXT: %[[d1_w:.*]] = mpc.convert %[[d1]] : !additive_i32 to !wires_i32
+// PARTITION-NEXT: %[[lt:.*]] = garbled_circuit.cmp ult, %[[d0_w]], %[[d1_w]] : !wires_i32
+// PARTITION-NEXT: %[[res:.*]] = garbled_circuit.select %[[lt]], %[[l0]], %[[l1]] : !wires_i32
+// PARTITION-NEXT: return %[[res]] : !wires_i32

@@ -1,7 +1,9 @@
 // RUN: heir-opt %s | FileCheck %s
+// RUN: heir-opt --mpc-partition %s | FileCheck %s
 
-// The program of nearest_neighbor.mlir with its kernels applied. This file is
-// written by hand: no pass produces it yet. It was derived as follows.
+// The program of nearest_neighbor.mlir after `--mpc-partition` applies its
+// kernels and selects schemes for the remaining ops. Running `--mpc-partition`
+// on this already-partitioned form leaves it unchanged.
 //
 // - Each pinned op is replaced by the body of its kernel.
 // - The ops that are not pinned, the subtractions and additions, are

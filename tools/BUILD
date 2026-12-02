@@ -75,6 +75,7 @@ cc_binary(
         "@heir//lib/Dialect/Lattigo/Transforms",
         "@heir//lib/Dialect/Lattigo/Transforms:BufferizableOpInterfaceImpl",
         "@heir//lib/Dialect/MPC/IR:Dialect",
+        "@heir//lib/Dialect/MPC/Transforms",
         "@heir//lib/Dialect/MathExt/IR:Dialect",
         "@heir//lib/Dialect/Mgmt/IR:Dialect",
         "@heir//lib/Dialect/Mgmt/Transforms",

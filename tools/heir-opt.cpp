@@ -45,6 +45,7 @@
 #include "lib/Dialect/Lattigo/Transforms/BufferizableOpInterfaceImpl.h"
 #include "lib/Dialect/Lattigo/Transforms/Passes.h"
 #include "lib/Dialect/MPC/IR/MPCDialect.h"
+#include "lib/Dialect/MPC/Transforms/Passes.h"
 #include "lib/Dialect/MathExt/IR/MathExtDialect.h"
 #include "lib/Dialect/Mgmt/IR/MgmtDialect.h"
 #include "lib/Dialect/Mgmt/Transforms/Passes.h"
@@ -421,6 +422,7 @@ int main(int argc, char** argv) {
   lattigo::registerLattigoPasses();
   lwe::registerLWEPasses();
   mgmt::registerMgmtPasses();
+  mpc::registerMPCPasses();
   openfhe::registerOpenfhePasses();
   polynomial::registerPolynomialPasses();
   preprocessing::registerPreprocessingPasses();
