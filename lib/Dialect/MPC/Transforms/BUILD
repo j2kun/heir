@@ -12,9 +12,32 @@ cc_library(
         "Passes.h",
     ],
     deps = [
+        ":ImplementKernels",
         ":Partition",
         ":pass_inc_gen",
         "@heir//lib/Dialect/MPC/IR:Dialect",
+    ],
+)
+
+cc_library(
+    name = "ImplementKernels",
+    srcs = ["ImplementKernels.cpp"],
+    hdrs = ["ImplementKernels.h"],
+    deps = [
+        ":pass_inc_gen",
+        "@heir//lib/Analysis/MPCPartitionAnalysis:MPCSchemes",
+        "@heir//lib/Dialect/GarbledCircuit/IR:Dialect",
+        "@heir//lib/Dialect/MPC/IR:Dialect",
+        "@heir//lib/Dialect/MPC/IR:TypeInterfaces",
+        "@heir//lib/Dialect/Secret/IR:Dialect",
+        "@heir//lib/Dialect/SecretSharing/IR:Dialect",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:ControlFlowInterfaces",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:Support",
     ],
 )
 
@@ -25,13 +48,13 @@ cc_library(
     deps = [
         ":pass_inc_gen",
         "@heir//lib/Analysis/MPCPartitionAnalysis",
+        "@heir//lib/Analysis/MPCPartitionAnalysis:MPCSchemes",
         "@heir//lib/Dialect/GarbledCircuit/IR:Dialect",
         "@heir//lib/Dialect/MPC/IR:Dialect",
         "@heir//lib/Dialect/MPC/IR:TypeInterfaces",
         "@heir//lib/Dialect/Secret/IR:Dialect",
         "@heir//lib/Dialect/SecretSharing/IR:Dialect",
         "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:ControlFlowInterfaces",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",

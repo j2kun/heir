@@ -1,7 +1,8 @@
 // RUN: heir-opt %s | FileCheck %s
 // RUN: heir-opt --wrap-generic %s | FileCheck %s --check-prefix=GENERIC
-// RUN: heir-opt --mpc-partition %s | FileCheck %s --check-prefix=PARTITION
-// RUN: heir-opt --wrap-generic --mpc-partition %s | FileCheck %s --check-prefix=PARTITION
+// RUN: heir-opt --mpc-partition %s | FileCheck %s --check-prefix=ANNOT
+// RUN: heir-opt --mpc-partition --mpc-implement-kernels %s | FileCheck %s --check-prefix=PARTITION
+// RUN: heir-opt --wrap-generic --mpc-partition --mpc-implement-kernels %s | FileCheck %s --check-prefix=PARTITION
 
 // An example of a user choosing the MPC scheme that implements individual ops.
 //
@@ -28,8 +29,8 @@
 //
 // Running `--mpc-partition` (directly or after `--wrap-generic`) solves the
 // scheme-selection ILP for the unpinned ops, respects the pinned kernels, and
-// lowers the function to the mixed-protocol form shown in
-// nearest_neighbor_mixed.mlir.
+// annotates the cleartext IR; `--mpc-implement-kernels` then lowers the
+// function to the mixed-protocol form shown in nearest_neighbor_mixed.mlir.
 
 !additive = !secret_sharing.additive<i32>
 !wires = !garbled_circuit.wires<i32>
@@ -103,9 +104,18 @@ func.func @nearest_neighbor(
 // GENERIC: arith.select %{{.*}}, %{{.*}}, %{{.*}} {mpc.kernel = #mpc.kernel<@select_garbled>} : i32
 // GENERIC: secret.yield
 
-// Running `--mpc-partition` produces the mixed-protocol program: distance
-// arithmetic in additive secret sharing, two conversions into garbled wires,
-// and comparison/selection in garbled circuits.
+// Running `--mpc-partition` annotates the unpinned ops and boundary values
+// while keeping the cleartext ops and kernel pins intact.
+// ANNOT: func.func @nearest_neighbor(%[[qx:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret}, %[[qy:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret}, %[[x0:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret}, %[[y0:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret}, %[[l0:.*]]: i32 {mpc.scheme = #mpc.scheme<"garbled_circuit">, secret.secret}, %[[x1:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret}, %[[y1:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret}, %[[l1:.*]]: i32 {mpc.scheme = #mpc.scheme<"garbled_circuit">, secret.secret}) -> (i32 {mpc.scheme = #mpc.scheme<"garbled_circuit">})
+// ANNOT: arith.subi %[[qx]], %[[x0]] {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+// ANNOT: arith.muli %{{.*}}, %{{.*}} {mpc.kernel = #mpc.kernel<@mul_shared>} : i32
+// ANNOT: arith.addi %{{.*}}, %{{.*}} {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+// ANNOT: arith.cmpi ult, %{{.*}}, %{{.*}} {mpc.kernel = #mpc.kernel<@less_than_garbled>} : i32
+// ANNOT: arith.select %{{.*}}, %[[l0]], %[[l1]] {mpc.kernel = #mpc.kernel<@select_garbled>} : i32
+
+// Running `--mpc-partition --mpc-implement-kernels` produces the mixed-protocol
+// program: distance arithmetic in additive secret sharing, two conversions into
+// garbled wires, and comparison/selection in garbled circuits.
 // PARTITION: func.func @nearest_neighbor(%[[qx:.*]]: !additive_i32, %[[qy:.*]]: !additive_i32, %[[x0:.*]]: !additive_i32, %[[y0:.*]]: !additive_i32, %[[l0:.*]]: !wires_i32, %[[x1:.*]]: !additive_i32, %[[y1:.*]]: !additive_i32, %[[l1:.*]]: !wires_i32) -> !wires_i32
 // PARTITION-NEXT: %[[dx0:.*]] = secret_sharing.sub %[[qx]], %[[x0]] : !additive_i32
 // PARTITION-NEXT: %[[dy0:.*]] = secret_sharing.sub %[[qy]], %[[y0]] : !additive_i32

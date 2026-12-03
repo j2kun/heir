@@ -1,5 +1,7 @@
 // RUN: heir-opt %s | FileCheck %s
 // RUN: heir-opt --mpc-partition %s | FileCheck %s
+// RUN: heir-opt --mpc-implement-kernels %s | FileCheck %s
+// RUN: heir-opt --mpc-partition --mpc-implement-kernels %s | FileCheck %s
 
 // The program of nearest_neighbor.mlir after `--mpc-partition` applies its
 // kernels and selects schemes for the remaining ops. Running `--mpc-partition`

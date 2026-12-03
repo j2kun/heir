@@ -61,7 +61,7 @@ TEST_F(MPCPartitionAnalysisTest, PolynomialSelectsSecretSharing) {
   ASSERT_EQ(part->orderedOps.size(), 3u);
   for (Operation* op : part->orderedOps) {
     EXPECT_EQ(analysis.getScheme(op), Scheme::kSecretSharing);
-    EXPECT_EQ(analysis.getPinnedKernel(op), nullptr);
+    EXPECT_EQ(analysis.getSelectedKernel(op), nullptr);
     EXPECT_TRUE(analysis.getConversions(op->getResult(0)).empty());
   }
 }
@@ -157,8 +157,8 @@ TEST_F(MPCPartitionAnalysisTest, RespectsPinnedKernelsAndAdaptsNeighbors) {
   ASSERT_EQ(part->orderedOps.size(), 2u);
 
   // Op 0 (muli) is pinned to @mul_garbled.
-  EXPECT_NE(analysis.getPinnedKernel(part->orderedOps[0]), nullptr);
-  EXPECT_EQ(analysis.getPinnedKernel(part->orderedOps[0]).getSymName(),
+  EXPECT_NE(analysis.getSelectedKernel(part->orderedOps[0]), nullptr);
+  EXPECT_EQ(analysis.getSelectedKernel(part->orderedOps[0]).getSymName(),
             "mul_garbled");
   // Op 1 (addi) adapts to garbled_circuit to avoid converting %p (Y->A).
   EXPECT_EQ(analysis.getScheme(part->orderedOps[1]), Scheme::kGarbledCircuit);
@@ -372,6 +372,131 @@ TEST_F(MPCPartitionAnalysisTest, FailsOnUnsupportedUnpinnedOp) {
 
   MPCPartitionAnalysis analysis(module.get());
   EXPECT_TRUE(failed(analysis.solve()));
+}
+
+TEST_F(MPCPartitionAnalysisTest, SelectsOptimalKernelFromCandidates) {
+  auto module = parseModule(R"mlir(
+    !additive = !secret_sharing.additive<i32>
+    !wires = !garbled_circuit.wires<i32>
+
+    mpc.kernel @mul_ss(%lhs: !additive, %rhs: !additive) -> !additive {
+      %0 = secret_sharing.mul %lhs, %rhs : !additive
+      mpc.yield %0 : !additive
+    }
+
+    mpc.kernel @mul_gc(%lhs: !wires, %rhs: !wires) -> !wires {
+      %0 = garbled_circuit.mul %lhs, %rhs : !wires
+      mpc.yield %0 : !wires
+    }
+
+    func.func @choose_kernel(%a: i32 {secret.secret}, %b: i32 {secret.secret}) -> i32 {
+      %p = arith.muli %a, %b {mpc.kernel_candidates = #mpc.kernel_candidates<[@mul_ss, @mul_gc]>} : i32
+      return %p : i32
+    }
+  )mlir");
+  ASSERT_TRUE(module);
+
+  // Under LAN, @mul_ss is cheaper than @mul_gc.
+  {
+    MPCPartitionAnalysis analysis(module.get());
+    ASSERT_TRUE(succeeded(analysis.solve()));
+    auto func = module->lookupSymbol<func::FuncOp>("choose_kernel");
+    const FunctionPartition* part = analysis.getPartition(func);
+    ASSERT_NE(part, nullptr);
+    ASSERT_EQ(part->orderedOps.size(), 1u);
+    ASSERT_NE(analysis.getSelectedKernel(part->orderedOps[0]), nullptr);
+    EXPECT_EQ(analysis.getSelectedKernel(part->orderedOps[0]).getSymName(),
+              "mul_ss");
+  }
+
+  // Under extreme latency weight (WAN), @mul_gc avoids the online round.
+  {
+    CostModelOptions wan;
+    wan.latencyWeight = 10.0;
+    wan.bandwidthWeight = 0.01;
+    MPCPartitionAnalysis analysis(module.get(), wan);
+    ASSERT_TRUE(succeeded(analysis.solve()));
+    auto func = module->lookupSymbol<func::FuncOp>("choose_kernel");
+    const FunctionPartition* part = analysis.getPartition(func);
+    ASSERT_NE(part, nullptr);
+    ASSERT_NE(analysis.getSelectedKernel(part->orderedOps[0]), nullptr);
+    EXPECT_EQ(analysis.getSelectedKernel(part->orderedOps[0]).getSymName(),
+              "mul_gc");
+  }
+}
+
+TEST_F(MPCPartitionAnalysisTest, DiscoversModuleLevelTargetOpKernels) {
+  auto module = parseModule(R"mlir(
+    !additive = !secret_sharing.additive<i32>
+    !wires = !garbled_circuit.wires<i32>
+
+    mpc.kernel @min_gc(%lhs: !wires, %rhs: !wires) -> !wires for "arith.minui" {
+      %c = garbled_circuit.cmp ult, %lhs, %rhs : !wires
+      %m = garbled_circuit.select %c, %lhs, %rhs : !wires
+      mpc.yield %m : !wires
+    }
+
+    mpc.kernel @min_from_ss(%lhs: !additive, %rhs: !additive) -> !wires for "arith.minui" {
+      %lw = mpc.convert %lhs : !additive to !wires
+      %rw = mpc.convert %rhs : !additive to !wires
+      %c = garbled_circuit.cmp ult, %lw, %rw : !wires
+      %m = garbled_circuit.select %c, %lw, %rw : !wires
+      mpc.yield %m : !wires
+    }
+
+    // %p is shared across two minui calls, so choosing @min_gc allows sharing
+    // one conversion on %p instead of paying two conversions inside @min_from_ss.
+    func.func @shared_min(%a: i32 {secret.secret}, %b: i32 {secret.secret},
+                          %c: i32 {secret.secret}, %d: i32 {secret.secret}) -> (i32, i32) {
+      %p = arith.muli %a, %b : i32
+      %m0 = arith.minui %p, %c : i32
+      %m1 = arith.minui %p, %d : i32
+      return %m0, %m1 : i32, i32
+    }
+  )mlir");
+  ASSERT_TRUE(module);
+
+  MPCPartitionAnalysis analysis(module.get());
+  ASSERT_TRUE(succeeded(analysis.solve()));
+  auto func = module->lookupSymbol<func::FuncOp>("shared_min");
+  const FunctionPartition* part = analysis.getPartition(func);
+  ASSERT_NE(part, nullptr);
+  ASSERT_EQ(part->orderedOps.size(), 3u);
+  EXPECT_EQ(analysis.getScheme(part->orderedOps[0]), Scheme::kSecretSharing);
+  ASSERT_NE(analysis.getSelectedKernel(part->orderedOps[1]), nullptr);
+  ASSERT_NE(analysis.getSelectedKernel(part->orderedOps[2]), nullptr);
+  EXPECT_EQ(analysis.getSelectedKernel(part->orderedOps[1]).getSymName(),
+            "min_gc");
+  EXPECT_EQ(analysis.getSelectedKernel(part->orderedOps[2]).getSymName(),
+            "min_gc");
+  EXPECT_EQ(analysis.getConversions(part->orderedOps[0]->getResult(0)).size(),
+            1u);
+}
+
+TEST_F(MPCPartitionAnalysisTest, RespectsSchemeAnnotationsAndConvertScheme) {
+  auto module = parseModule(R"mlir(
+    func.func @annotated(
+        %a: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret},
+        %b: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret})
+        -> (i32 {mpc.scheme = #mpc.scheme<"garbled_circuit">}) {
+      %p = arith.muli %a, %b {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+      %pw = mpc.convert_scheme %p : i32 from #mpc.scheme<"secret_sharing"> to #mpc.scheme<"garbled_circuit">
+      return %pw : i32
+    }
+  )mlir");
+  ASSERT_TRUE(module);
+
+  MPCPartitionAnalysis analysis(module.get());
+  ASSERT_TRUE(succeeded(analysis.solve()));
+  auto func = module->lookupSymbol<func::FuncOp>("annotated");
+  const FunctionPartition* part = analysis.getPartition(func);
+  ASSERT_NE(part, nullptr);
+  ASSERT_EQ(part->orderedOps.size(), 2u);
+  EXPECT_EQ(analysis.getScheme(part->orderedOps[0]), Scheme::kSecretSharing);
+  EXPECT_TRUE(
+      analysis.getConversions(part->orderedOps[0]->getResult(0)).empty());
+  EXPECT_TRUE(
+      analysis.getConversions(part->orderedOps[1]->getResult(0)).empty());
 }
 
 }  // namespace

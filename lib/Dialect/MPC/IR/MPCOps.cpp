@@ -1,5 +1,7 @@
 #include "lib/Dialect/MPC/IR/MPCOps.h"
 
+#include <optional>
+
 #include "lib/Dialect/MPC/IR/MPCTypeInterfaces.h"
 #include "llvm/include/llvm/ADT/STLExtras.h"          // from @llvm-project
 #include "llvm/include/llvm/ADT/SmallVector.h"        // from @llvm-project
@@ -54,6 +56,33 @@ OpFoldResult ConvertOp::fold(FoldAdaptor adaptor) {
 }
 
 //===----------------------------------------------------------------------===//
+// ConvertSchemeOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult ConvertSchemeOp::verify() {
+  if (isa<MPCTypeInterface>(getInput().getType())) {
+    return emitOpError() << "operates on non-MPC types, but got "
+                         << getInput().getType()
+                         << " (use 'mpc.convert' for concrete MPC types)";
+  }
+  return success();
+}
+
+OpFoldResult ConvertSchemeOp::fold(FoldAdaptor adaptor) {
+  // A conversion to the same scheme is a no-op.
+  if (getFrom() == getTo()) return getInput();
+
+  // A conversion that undoes the conversion producing its input is a no-op.
+  if (auto producer = getInput().getDefiningOp<ConvertSchemeOp>()) {
+    if (producer.getTo() == getFrom() && producer.getFrom() == getTo()) {
+      return producer.getInput();
+    }
+  }
+
+  return {};
+}
+
+//===----------------------------------------------------------------------===//
 // YieldOp
 //===----------------------------------------------------------------------===//
 
@@ -84,16 +113,21 @@ LogicalResult KernelOp::verify() {
                          << "), but its type declares arguments of types ("
                          << argumentTypes << ")";
   }
+  if (std::optional<StringRef> targetOp = getTargetOp()) {
+    if (targetOp->empty()) {
+      return emitOpError() << "target_op must not be empty";
+    }
+  }
   return success();
 }
 
 // Parses
 //
 //   mpc.kernel private @name(%arg0: type0, ...) -> (resultType0, ...)
-//       attributes {...} { body }
+//       for "op.name" attributes {...} { body }
 //
-// where the visibility keyword, the result list, and the attribute dictionary
-// are optional.
+// where the visibility keyword, the result list, the `for` clause, and the
+// attribute dictionary are optional.
 ParseResult KernelOp::parse(OpAsmParser& parser, OperationState& result) {
   (void)impl::parseOptionalVisibilityKeyword(parser, result.attributes);
 
@@ -117,6 +151,14 @@ ParseResult KernelOp::parse(OpAsmParser& parser, OperationState& result) {
                       TypeAttr::get(parser.getBuilder().getFunctionType(
                           argumentTypes, resultTypes)));
 
+  if (succeeded(parser.parseOptionalKeyword("for"))) {
+    StringAttr targetOpAttr;
+    if (parser.parseAttribute(targetOpAttr,
+                              getTargetOpAttrName(result.name).getValue(),
+                              result.attributes))
+      return failure();
+  }
+
   if (parser.parseOptionalAttrDictWithKeyword(result.attributes))
     return failure();
 
@@ -139,10 +181,15 @@ void KernelOp::print(OpAsmPrinter& p) {
   p << ')';
   p.printOptionalArrowTypeList(getFunctionType().getResults());
 
+  if (StringAttr targetOp = getTargetOpAttr()) {
+    p << " for ";
+    p.printAttribute(targetOp);
+  }
+
   p.printOptionalAttrDictWithKeyword(
       (*this)->getAttrs(),
       {getSymNameAttrName().getValue(), getSymVisibilityAttrName().getValue(),
-       getFunctionTypeAttrName().getValue()});
+       getFunctionTypeAttrName().getValue(), getTargetOpAttrName().getValue()});
 
   p << ' ';
   p.printRegion(getBody(), /*printEntryBlockArgs=*/false,

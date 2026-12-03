@@ -1,5 +1,6 @@
 #include "lib/Dialect/MPC/IR/MPCDialect.h"
 
+#include "llvm/include/llvm/ADT/StringRef.h"             // from @llvm-project
 #include "llvm/include/llvm/Support/Casting.h"           // from @llvm-project
 #include "mlir/include/mlir/IR/Attributes.h"             // from @llvm-project
 #include "mlir/include/mlir/IR/Diagnostics.h"            // from @llvm-project
@@ -38,18 +39,98 @@ void MPCDialect::initialize() {
       >();
 }
 
-// The `mpc.kernel` attribute name is reserved for #mpc.kernel attributes.
-// Whether the kernel named by such an attribute exists and fits the operation
-// is checked by KernelAttr::verifySymbolUses.
+// The `mpc.kernel`, `mpc.kernel_candidates`, and `mpc.scheme` attribute names
+// are reserved for their respective `#mpc.*` attributes and are mutually
+// exclusive on an operation.
 LogicalResult MPCDialect::verifyOperationAttribute(Operation* op,
                                                    NamedAttribute attribute) {
-  if (attribute.getName().getValue() == kKernelAttrName &&
-      !isa<KernelAttr>(attribute.getValue())) {
+  StringRef name = attribute.getName().getValue();
+  if (name == kKernelAttrName) {
+    if (!isa<KernelAttr>(attribute.getValue())) {
+      return op->emitOpError()
+             << "expects the '" << kKernelAttrName
+             << "' attribute to be of the form #mpc.kernel<@kernel_name>, but "
+                "found "
+             << attribute.getValue();
+    }
+    return success();
+  }
+  if (name == kKernelCandidatesAttrName) {
+    if (!isa<KernelCandidatesAttr>(attribute.getValue())) {
+      return op->emitOpError()
+             << "expects the '" << kKernelCandidatesAttrName
+             << "' attribute to be of the form "
+                "#mpc.kernel_candidates<[@k0, ...]>, but found "
+             << attribute.getValue();
+    }
+    if (op->hasAttr(kKernelAttrName)) {
+      return op->emitOpError()
+             << "cannot have both '" << kKernelAttrName << "' and '"
+             << kKernelCandidatesAttrName << "' attributes";
+    }
+    return success();
+  }
+  if (name == kSchemeAttrName) {
+    if (!isa<SchemeAttr>(attribute.getValue())) {
+      return op->emitOpError()
+             << "expects the '" << kSchemeAttrName
+             << "' attribute to be of the form #mpc.scheme<\"...\">, but found "
+             << attribute.getValue();
+    }
+    if (op->hasAttr(kKernelAttrName)) {
+      return op->emitOpError()
+             << "cannot have both '" << kSchemeAttrName << "' and '"
+             << kKernelAttrName << "' attributes";
+    }
+    if (op->hasAttr(kKernelCandidatesAttrName)) {
+      return op->emitOpError()
+             << "cannot have both '" << kSchemeAttrName << "' and '"
+             << kKernelCandidatesAttrName << "' attributes";
+    }
+    return success();
+  }
+  return success();
+}
+
+LogicalResult MPCDialect::verifyRegionArgAttribute(Operation* op,
+                                                   unsigned regionIndex,
+                                                   unsigned argIndex,
+                                                   NamedAttribute attribute) {
+  StringRef name = attribute.getName().getValue();
+  if (name == kSchemeAttrName) {
+    if (!isa<SchemeAttr>(attribute.getValue())) {
+      return op->emitOpError()
+             << "expects the '" << kSchemeAttrName
+             << "' argument attribute to be of the form #mpc.scheme<\"...\">, "
+                "but found "
+             << attribute.getValue();
+    }
+    return success();
+  }
+  if (name == kKernelAttrName || name == kKernelCandidatesAttrName) {
     return op->emitOpError()
-           << "expects the '" << kKernelAttrName
-           << "' attribute to be of the form #mpc.kernel<@kernel_name>, but "
-              "found "
-           << attribute.getValue();
+           << "does not allow '" << name << "' as a region argument attribute";
+  }
+  return success();
+}
+
+LogicalResult MPCDialect::verifyRegionResultAttribute(
+    Operation* op, unsigned regionIndex, unsigned resultIndex,
+    NamedAttribute attribute) {
+  StringRef name = attribute.getName().getValue();
+  if (name == kSchemeAttrName) {
+    if (!isa<SchemeAttr>(attribute.getValue())) {
+      return op->emitOpError()
+             << "expects the '" << kSchemeAttrName
+             << "' result attribute to be of the form #mpc.scheme<\"...\">, "
+                "but found "
+             << attribute.getValue();
+    }
+    return success();
+  }
+  if (name == kKernelAttrName || name == kKernelCandidatesAttrName) {
+    return op->emitOpError()
+           << "does not allow '" << name << "' as a region result attribute";
   }
   return success();
 }

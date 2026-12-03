@@ -87,3 +87,25 @@ mpc.kernel @mul_by_way_of_garbling(%lhs: !additive, %rhs: !additive) -> !additiv
   %product_shared = mpc.convert %product : !wires to !additive
   mpc.yield %product_shared : !additive
 }
+
+// A kernel may declare the op name it implements via `for "..."`.
+// CHECK: mpc.kernel @min_garbled(%[[lhs:.*]]: !wires_i32, %[[rhs:.*]]: !wires_i32) -> !wires_i32 for "arith.minui" {
+mpc.kernel @min_garbled(%lhs: !wires, %rhs: !wires) -> !wires for "arith.minui" {
+  %c = garbled_circuit.cmp ult, %lhs, %rhs : !wires
+  %m = garbled_circuit.select %c, %lhs, %rhs : !wires
+  mpc.yield %m : !wires
+}
+
+// Ops may carry competing kernel candidates or a direct scheme annotation, and
+// function arguments and results may carry `mpc.scheme`.
+// CHECK: func.func @candidates_and_scheme(%[[a:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">}, %[[b:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">}) -> (i32 {mpc.scheme = #mpc.scheme<"secret_sharing">})
+func.func @candidates_and_scheme(
+    %a: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">},
+    %b: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">})
+    -> (i32 {mpc.scheme = #mpc.scheme<"secret_sharing">}) {
+  // CHECK: arith.muli %[[a]], %[[b]] {mpc.kernel_candidates = #mpc.kernel_candidates<[@mul_shared, @mul_by_way_of_garbling]>} : i32
+  %p = arith.muli %a, %b {mpc.kernel_candidates = #mpc.kernel_candidates<[@mul_shared, @mul_by_way_of_garbling]>} : i32
+  // CHECK: arith.addi %{{.*}}, %[[b]] {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+  %s = arith.addi %p, %b {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+  return %s : i32
+}

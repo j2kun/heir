@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "lib/Analysis/MPCPartitionAnalysis/MPCPartitionSolver.h"
+#include "lib/Analysis/MPCPartitionAnalysis/MPCSchemes.h"
 #include "lib/Analysis/SecretnessAnalysis/SecretnessAnalysis.h"
 #include "lib/Dialect/GarbledCircuit/IR/GarbledCircuitOps.h"
 #include "lib/Dialect/GarbledCircuit/IR/GarbledCircuitTypes.h"
@@ -26,6 +27,7 @@
 #include "llvm/include/llvm/ADT/EquivalenceClasses.h"      // from @llvm-project
 #include "llvm/include/llvm/ADT/STLExtras.h"               // from @llvm-project
 #include "llvm/include/llvm/ADT/SmallVector.h"             // from @llvm-project
+#include "llvm/include/llvm/ADT/StringMap.h"               // from @llvm-project
 #include "llvm/include/llvm/ADT/StringRef.h"               // from @llvm-project
 #include "llvm/include/llvm/Support/Casting.h"             // from @llvm-project
 #include "llvm/include/llvm/Support/Debug.h"               // from @llvm-project
@@ -35,6 +37,7 @@
 #include "mlir/include/mlir/Dialect/Arith/IR/Arith.h"      // from @llvm-project
 #include "mlir/include/mlir/Dialect/Func/IR/FuncOps.h"     // from @llvm-project
 #include "mlir/include/mlir/IR/Block.h"                    // from @llvm-project
+#include "mlir/include/mlir/IR/BuiltinOps.h"               // from @llvm-project
 #include "mlir/include/mlir/IR/BuiltinTypes.h"             // from @llvm-project
 #include "mlir/include/mlir/IR/Operation.h"                // from @llvm-project
 #include "mlir/include/mlir/IR/Region.h"                   // from @llvm-project
@@ -180,16 +183,24 @@ Cost estimateKernelCost(KernelOp kernel, const CostModelOptions& options) {
 
 bool functionTouchesSecretsOrMPC(func::FuncOp funcOp,
                                  const DataFlowSolver& solver) {
-  for (BlockArgument arg : funcOp.getArguments()) {
+  for (auto [idx, arg] : llvm::enumerate(funcOp.getArguments())) {
     if (isSecret(arg, &solver) || isa<MPCTypeInterface>(arg.getType()) ||
-        isa<secret::SecretType>(arg.getType())) {
+        isa<secret::SecretType>(arg.getType()) ||
+        funcOp.getArgAttr(idx, MPCDialect::kSchemeAttrName)) {
+      return true;
+    }
+  }
+  for (unsigned resIdx = 0; resIdx < funcOp.getNumResults(); ++resIdx) {
+    if (funcOp.getResultAttr(resIdx, MPCDialect::kSchemeAttrName)) {
       return true;
     }
   }
   bool found = false;
   funcOp.walk([&](Operation* op) {
-    if (isa<secret::GenericOp>(op) ||
-        op->hasAttr(MPCDialect::kKernelAttrName)) {
+    if (isa<secret::GenericOp, ConvertSchemeOp>(op) ||
+        op->hasAttr(MPCDialect::kKernelAttrName) ||
+        op->hasAttr(MPCDialect::kKernelCandidatesAttrName) ||
+        op->hasAttr(MPCDialect::kSchemeAttrName)) {
       found = true;
       return WalkResult::interrupt();
     }
@@ -230,33 +241,6 @@ bool isAcyclicForwardEdge(RegionBranchOpInterface regionBranchOp,
 }
 
 }  // namespace
-
-llvm::StringRef schemeName(Scheme scheme) {
-  switch (scheme) {
-    case Scheme::kSecretSharing:
-      return "secret_sharing";
-    case Scheme::kGarbledCircuit:
-      return "garbled_circuit";
-  }
-  llvm_unreachable("unknown MPC scheme");
-}
-
-std::optional<Scheme> getSchemeForType(Type type) {
-  if (isa<secret_sharing::AdditiveType>(type)) return Scheme::kSecretSharing;
-  if (isa<garbled_circuit::WiresType>(type)) return Scheme::kGarbledCircuit;
-  return std::nullopt;
-}
-
-Type getTypeForScheme(Type cleartextType, Scheme scheme) {
-  MLIRContext* ctx = cleartextType.getContext();
-  switch (scheme) {
-    case Scheme::kSecretSharing:
-      return secret_sharing::AdditiveType::get(ctx, cleartextType);
-    case Scheme::kGarbledCircuit:
-      return garbled_circuit::WiresType::get(ctx, cleartextType);
-  }
-  llvm_unreachable("unknown MPC scheme");
-}
 
 Cost getConversionCost(Scheme from, Scheme to, unsigned bitWidth,
                        const CostModelOptions& options) {
@@ -363,11 +347,14 @@ LogicalResult MPCPartitionAnalysis::analyzeFunction(
   DenseMap<Value, ValueId> valueToId;
   SmallVector<Value> idToValue;
 
+  struct CandidateChoice {
+    KernelOp kernel = nullptr;
+    std::optional<Scheme> scheme;
+  };
+
   struct BuiltOpMeta {
     Operation* op = nullptr;
-    KernelOp pinnedKernel = nullptr;
-    // Candidate index -> Scheme (only populated when !pinnedKernel).
-    SmallVector<Scheme, 2> candidateSchemes;
+    SmallVector<CandidateChoice, 2> choices;
     // Maps each op operand index -> index in OpSpec::operands, or -1 if
     // untracked (public).
     SmallVector<int> operandToTrackedIdx;
@@ -376,6 +363,17 @@ LogicalResult MPCPartitionAnalysis::analyzeFunction(
     SmallVector<int> resultToTrackedIdx;
   };
   SmallVector<BuiltOpMeta> builtOps;
+
+  // Index module-level `mpc.kernel ... for "<op>"` declarations so unpinned
+  // ops can automatically discover competing kernel implementations.
+  llvm::StringMap<SmallVector<KernelOp>> targetOpKernels;
+  if (auto moduleOp = funcOp->getParentOfType<ModuleOp>()) {
+    for (KernelOp kernel : moduleOp.getOps<KernelOp>()) {
+      if (std::optional<StringRef> targetOp = kernel.getTargetOp()) {
+        targetOpKernels[*targetOp].push_back(kernel);
+      }
+    }
+  }
 
   auto getCanonical = [&](Value v) -> Value {
     return partition.getCanonicalValue(v);
@@ -416,7 +414,27 @@ LogicalResult MPCPartitionAnalysis::analyzeFunction(
 
   // 1. Register secret / MPC function arguments.
   for (auto [idx, arg] : llvm::enumerate(funcOp.getArguments())) {
-    if (!isValueSecret(arg)) continue;
+    auto schemeAttr =
+        funcOp.getArgAttrOfType<SchemeAttr>(idx, MPCDialect::kSchemeAttrName);
+    if (!isValueSecret(arg) && !schemeAttr) continue;
+
+    std::optional<Scheme> pinnedInputScheme = getSchemeForType(arg.getType());
+    if (schemeAttr) {
+      std::optional<Scheme> attrScheme = parseSchemeAttr(schemeAttr);
+      if (!attrScheme) {
+        return funcOp.emitOpError()
+               << "argument #" << idx << " has unknown mpc.scheme '"
+               << schemeAttr.getScheme() << "'";
+      }
+      if (pinnedInputScheme && *pinnedInputScheme != *attrScheme) {
+        return funcOp.emitOpError()
+               << "argument #" << idx << " has type " << arg.getType()
+               << " (scheme '" << schemeName(*pinnedInputScheme)
+               << "'), which conflicts with mpc.scheme '"
+               << schemeAttr.getScheme() << "'";
+      }
+      pinnedInputScheme = *attrScheme;
+    }
 
     IntegerType intTy = getSignlessCleartextIntType(arg.getType());
     if (!intTy) {
@@ -425,7 +443,7 @@ LogicalResult MPCPartitionAnalysis::analyzeFunction(
              << ", but MPC partitioning currently supports only signless "
                 "scalar integer types";
     }
-    addProblemValue(arg, intTy.getWidth(), getSchemeForType(arg.getType()),
+    addProblemValue(arg, intTy.getWidth(), pinnedInputScheme,
                     /*execWeight=*/1.0, "arg" + std::to_string(idx));
   }
 
@@ -441,13 +459,38 @@ LogicalResult MPCPartitionAnalysis::analyzeFunction(
         for (auto [resIdx, retVal] : llvm::enumerate(returnOp.getOperands())) {
           Value canon = getCanonical(retVal);
           auto it = valueToId.find(canon);
-          if (it == valueToId.end()) continue;
-          // If the function signature already specifies a concrete MPC return
-          // type, preserve it as a required output scheme.
-          if (auto existingScheme =
-                  getSchemeForType(funcOp.getResultTypes()[resIdx])) {
+          std::optional<Scheme> reqScheme =
+              getSchemeForType(funcOp.getResultTypes()[resIdx]);
+          if (auto schemeAttr = funcOp.getResultAttrOfType<SchemeAttr>(
+                  resIdx, MPCDialect::kSchemeAttrName)) {
+            std::optional<Scheme> attrScheme = parseSchemeAttr(schemeAttr);
+            if (!attrScheme) {
+              return funcOp.emitOpError()
+                     << "result #" << resIdx << " has unknown mpc.scheme '"
+                     << schemeAttr.getScheme() << "'";
+            }
+            if (reqScheme && *reqScheme != *attrScheme) {
+              return funcOp.emitOpError()
+                     << "result #" << resIdx << " has type "
+                     << funcOp.getResultTypes()[resIdx] << " (scheme '"
+                     << schemeName(*reqScheme)
+                     << "'), which conflicts with mpc.scheme '"
+                     << schemeAttr.getScheme() << "'";
+            }
+            reqScheme = *attrScheme;
+          }
+          if (it == valueToId.end()) {
+            if (reqScheme.has_value()) {
+              return returnOp.emitOpError()
+                     << "return value #" << resIdx
+                     << " is not secret, but function result #" << resIdx
+                     << " requires scheme '" << schemeName(*reqScheme) << "'";
+            }
+            continue;
+          }
+          if (reqScheme.has_value()) {
             problem.values[it->second].requiredOutputScheme =
-                static_cast<SchemeId>(*existingScheme);
+                static_cast<SchemeId>(*reqScheme);
           }
         }
         continue;
@@ -680,6 +723,10 @@ LogicalResult MPCPartitionAnalysis::analyzeFunction(
 
       auto kernelAttr =
           op.getAttrOfType<KernelAttr>(MPCDialect::kKernelAttrName);
+      auto kernelCandidatesAttr = op.getAttrOfType<KernelCandidatesAttr>(
+          MPCDialect::kKernelCandidatesAttrName);
+      auto schemeAttr =
+          op.getAttrOfType<SchemeAttr>(MPCDialect::kSchemeAttrName);
       bool anyTrackedOperand = llvm::any_of(op.getOperands(), [&](Value v) {
         return valueToId.contains(getCanonical(v));
       });
@@ -689,8 +736,9 @@ LogicalResult MPCPartitionAnalysis::analyzeFunction(
           llvm::any_of(op.getResultTypes(),
                        [](Type t) { return isa<MPCTypeInterface>(t); });
 
-      // Skip purely public operations with no kernel pin.
-      if (!kernelAttr && !anyTrackedOperand && !anyMPCType) {
+      // Skip purely public operations with no MPC annotations or types.
+      if (!kernelAttr && !kernelCandidatesAttr && !schemeAttr &&
+          !isa<ConvertSchemeOp>(op) && !anyTrackedOperand && !anyMPCType) {
         continue;
       }
 
@@ -707,9 +755,212 @@ LogicalResult MPCPartitionAnalysis::analyzeFunction(
       meta.operandToTrackedIdx.assign(op.getNumOperands(), -1);
       meta.resultToTrackedIdx.assign(op.getNumResults(), -1);
 
-      if (kernelAttr) {
-        // Pinned operation: one fixed candidate derived from the kernel's
-        // signature and body cost.
+      bool allOperandsTracked = true;
+      for (auto [m, operand] : llvm::enumerate(op.getOperands())) {
+        Value canon = getCanonical(operand);
+        auto valIt = valueToId.find(canon);
+        if (valIt != valueToId.end()) {
+          meta.operandToTrackedIdx[m] =
+              static_cast<int>(opSpec.operands.size());
+          opSpec.operands.push_back(valIt->second);
+        } else {
+          allOperandsTracked = false;
+        }
+      }
+
+      bool resultsInitialized = false;
+      auto ensureTrackedResults =
+          [&](ArrayRef<std::optional<Scheme>> resSchemes,
+              ArrayRef<Type> resTypes, bool strictErrors,
+              StringRef sourceDesc) -> FailureOr<bool> {
+        if (!resultsInitialized) {
+          for (auto [r, resScheme] : llvm::enumerate(resSchemes)) {
+            if (!resScheme.has_value()) continue;
+            IntegerType intTy = getSignlessCleartextIntType(resTypes[r]);
+            if (!intTy) {
+              if (!strictErrors) return false;
+              return op.emitOpError()
+                     << "result #" << r << " (" << sourceDesc
+                     << ") has unsupported type " << resTypes[r]
+                     << " (MPC partitioning currently supports only signless "
+                        "scalar integer types)";
+            }
+            ValueId resId = addProblemValue(
+                op.getResult(r), intTy.getWidth(), std::nullopt, blockWeight,
+                opSpec.name + "_r" + std::to_string(r));
+            meta.resultToTrackedIdx[r] =
+                static_cast<int>(opSpec.results.size());
+            opSpec.results.push_back(resId);
+          }
+          resultsInitialized = true;
+          return true;
+        }
+        for (auto [r, resScheme] : llvm::enumerate(resSchemes)) {
+          bool expectedTracked = meta.resultToTrackedIdx[r] >= 0;
+          if (resScheme.has_value() != expectedTracked) {
+            if (!strictErrors) return false;
+            return op.emitOpError()
+                   << "candidate " << sourceDesc
+                   << " disagrees with other candidates on whether result #"
+                   << r << " is secret";
+          }
+        }
+        return true;
+      };
+
+      auto tryAddKernelCandidate = [&](KernelOp kernel,
+                                       bool strictErrors) -> FailureOr<bool> {
+        FunctionType kernelTy = kernel.getFunctionType();
+        if (kernelTy.getNumInputs() != op.getNumOperands() ||
+            kernelTy.getNumResults() != op.getNumResults()) {
+          if (!strictErrors) return false;
+          return op.emitOpError() << "kernel '@" << kernel.getSymName()
+                                  << "' arity does not match operation";
+        }
+
+        for (auto [m, operandTy, argTy] :
+             llvm::enumerate(op.getOperandTypes(), kernelTy.getInputs())) {
+          if (!isRepresentationOf(argTy, operandTy)) {
+            if (!strictErrors) return false;
+            return op.emitOpError()
+                   << "operand #" << m << " of type " << operandTy
+                   << " does not match kernel '@" << kernel.getSymName()
+                   << "' argument type " << argTy;
+          }
+        }
+        for (auto [r, resTy, kResTy] :
+             llvm::enumerate(op.getResultTypes(), kernelTy.getResults())) {
+          if (!isRepresentationOf(kResTy, resTy)) {
+            if (!strictErrors) return false;
+            return op.emitOpError()
+                   << "result #" << r << " of type " << resTy
+                   << " does not match kernel '@" << kernel.getSymName()
+                   << "' result type " << kResTy;
+          }
+        }
+
+        CandidateSpec cand;
+        cand.name = kernel.getSymName().str();
+        for (size_t m = 0; m < op.getNumOperands(); ++m) {
+          Type argTy = kernelTy.getInput(m);
+          std::optional<Scheme> argScheme = getSchemeForType(argTy);
+          bool isTracked = meta.operandToTrackedIdx[m] >= 0;
+          if (isTracked) {
+            if (!argScheme.has_value()) {
+              if (!strictErrors) return false;
+              return op.emitOpError()
+                     << "operand #" << m << " is secret, but pinned kernel '@"
+                     << kernel.getSymName() << "' expects non-MPC type "
+                     << argTy << " (implicit reveal is not supported)";
+            }
+            cand.operandSchemes.push_back(static_cast<SchemeId>(*argScheme));
+          } else if (argScheme.has_value()) {
+            if (!strictErrors) return false;
+            return op.emitOpError()
+                   << "operand #" << m << " is not secret, but pinned kernel '@"
+                   << kernel.getSymName() << "' expects MPC type " << argTy;
+          }
+        }
+
+        SmallVector<std::optional<Scheme>> resSchemes;
+        resSchemes.reserve(op.getNumResults());
+        for (size_t r = 0; r < op.getNumResults(); ++r) {
+          resSchemes.push_back(getSchemeForType(kernelTy.getResult(r)));
+        }
+        FailureOr<bool> ok =
+            ensureTrackedResults(resSchemes, kernelTy.getResults(),
+                                 strictErrors, kernel.getSymName());
+        if (failed(ok)) return failure();
+        if (!*ok) return false;
+
+        for (size_t r = 0; r < op.getNumResults(); ++r) {
+          if (resSchemes[r].has_value()) {
+            cand.resultSchemes.push_back(static_cast<SchemeId>(*resSchemes[r]));
+          }
+        }
+        cand.cost = scaleCost(estimateKernelCost(kernel, options), blockWeight);
+        opSpec.candidates.push_back(std::move(cand));
+        meta.choices.push_back({kernel, std::nullopt});
+        return true;
+      };
+
+      auto builtinSupportsScheme = [](Operation& targetOp, Scheme scheme) {
+        if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(targetOp)) {
+          return true;
+        }
+        if (isa<arith::CmpIOp, arith::SelectOp>(targetOp)) {
+          return scheme == Scheme::kGarbledCircuit;
+        }
+        if (isa<secret_sharing::AddOp, secret_sharing::SubOp,
+                secret_sharing::MulOp>(targetOp)) {
+          return scheme == Scheme::kSecretSharing;
+        }
+        if (isa<garbled_circuit::AddOp, garbled_circuit::SubOp,
+                garbled_circuit::MulOp, garbled_circuit::CmpOp,
+                garbled_circuit::SelectOp>(targetOp)) {
+          return scheme == Scheme::kGarbledCircuit;
+        }
+        return false;
+      };
+
+      unsigned bitWidth = getOpBitWidth(&op);
+      auto addUniformBuiltinCandidate = [&](Scheme scheme) -> LogicalResult {
+        SmallVector<std::optional<Scheme>> resSchemes(op.getNumResults(),
+                                                      scheme);
+        SmallVector<Type> resTypes(op.getResultTypes().begin(),
+                                   op.getResultTypes().end());
+        FailureOr<bool> ok = ensureTrackedResults(
+            resSchemes, resTypes, /*strictErrors=*/true, schemeName(scheme));
+        if (failed(ok)) return failure();
+
+        CandidateSpec cand;
+        cand.name = schemeName(scheme).str();
+        cand.operandSchemes.assign(opSpec.operands.size(),
+                                   static_cast<SchemeId>(scheme));
+        cand.resultSchemes.assign(opSpec.results.size(),
+                                  static_cast<SchemeId>(scheme));
+        cand.cost = scaleCost(getBuiltinOpCost(&op, scheme, bitWidth, options),
+                              blockWeight);
+        opSpec.candidates.push_back(std::move(cand));
+        meta.choices.push_back({nullptr, scheme});
+        return success();
+      };
+
+      if (auto convSchemeOp = dyn_cast<ConvertSchemeOp>(op)) {
+        if (kernelAttr || kernelCandidatesAttr || schemeAttr) {
+          return op.emitOpError(
+              "mpc.convert_scheme cannot carry mpc.scheme, mpc.kernel, or "
+              "mpc.kernel_candidates attributes");
+        }
+        if (!allOperandsTracked) {
+          return op.emitOpError("mpc.convert_scheme operand is not secret");
+        }
+        std::optional<Scheme> src = parseSchemeAttr(convSchemeOp.getFrom());
+        std::optional<Scheme> dst = parseSchemeAttr(convSchemeOp.getTo());
+        if (!src) {
+          return op.emitOpError() << "unknown source mpc.scheme '"
+                                  << convSchemeOp.getFrom().getScheme() << "'";
+        }
+        if (!dst) {
+          return op.emitOpError() << "unknown destination mpc.scheme '"
+                                  << convSchemeOp.getTo().getScheme() << "'";
+        }
+        SmallVector<std::optional<Scheme>> resSchemes = {*dst};
+        SmallVector<Type> resTypes = {convSchemeOp.getOutput().getType()};
+        if (failed(ensureTrackedResults(resSchemes, resTypes,
+                                        /*strictErrors=*/true,
+                                        "convert_scheme"))) {
+          return failure();
+        }
+        CandidateSpec cand;
+        cand.name = "convert_scheme";
+        cand.operandSchemes = {static_cast<SchemeId>(*src)};
+        cand.resultSchemes = {static_cast<SchemeId>(*dst)};
+        cand.cost = scaleCost(getConversionCost(*src, *dst, bitWidth, options),
+                              blockWeight);
+        opSpec.candidates.push_back(std::move(cand));
+        meta.choices.push_back({nullptr, *dst});
+      } else if (kernelAttr) {
         KernelOp kernel = symbolTable.lookupNearestSymbolFrom<KernelOp>(
             &op, kernelAttr.getKernel());
         if (!kernel) {
@@ -717,132 +968,100 @@ LogicalResult MPCPartitionAnalysis::analyzeFunction(
                  << "pinned kernel '@" << kernelAttr.getKernel().getValue()
                  << "' not found";
         }
-
-        meta.pinnedKernel = kernel;
-        FunctionType kernelTy = kernel.getFunctionType();
+        if (failed(tryAddKernelCandidate(kernel, /*strictErrors=*/true))) {
+          return failure();
+        }
+      } else if (kernelCandidatesAttr) {
+        for (FlatSymbolRefAttr kernelRef : kernelCandidatesAttr.getKernels()) {
+          KernelOp kernel =
+              symbolTable.lookupNearestSymbolFrom<KernelOp>(&op, kernelRef);
+          if (!kernel) {
+            return op.emitOpError() << "candidate kernel '@"
+                                    << kernelRef.getValue() << "' not found";
+          }
+          if (failed(tryAddKernelCandidate(kernel, /*strictErrors=*/true))) {
+            return failure();
+          }
+        }
+      } else if (schemeAttr) {
+        std::optional<Scheme> pinnedScheme = parseSchemeAttr(schemeAttr);
+        if (!pinnedScheme) {
+          return op.emitOpError()
+                 << "unknown mpc.scheme '" << schemeAttr.getScheme() << "'";
+        }
+        if (!allOperandsTracked) {
+          return op.emitOpError()
+                 << "op with mpc.scheme mixes secret and public operands, "
+                    "which is not yet supported (consider providing an "
+                    "mpc.kernel)";
+        }
+        if (!builtinSupportsScheme(op, *pinnedScheme)) {
+          return op.emitOpError()
+                 << "cannot be implemented with built-in scheme '"
+                 << schemeName(*pinnedScheme)
+                 << "' (consider providing an mpc.kernel)";
+        }
+        if (failed(addUniformBuiltinCandidate(*pinnedScheme))) {
+          return failure();
+        }
+      } else if (auto convOp = dyn_cast<ConvertOp>(op)) {
+        if (!allOperandsTracked) {
+          return op.emitOpError("mpc.convert operand is not secret");
+        }
+        auto src = getSchemeForType(convOp.getInput().getType());
+        auto dst = getSchemeForType(convOp.getOutput().getType());
+        if (!src || !dst) {
+          return op.emitOpError(
+              "mpc.convert uses an MPC type not supported by MPC "
+              "partitioning");
+        }
+        SmallVector<std::optional<Scheme>> resSchemes = {*dst};
+        SmallVector<Type> resTypes = {convOp.getOutput().getType()};
+        if (failed(ensureTrackedResults(resSchemes, resTypes,
+                                        /*strictErrors=*/true, "convert"))) {
+          return failure();
+        }
         CandidateSpec cand;
-        cand.name = kernel.getSymName().str();
-
-        for (auto [m, operand] : llvm::enumerate(op.getOperands())) {
-          Value canon = getCanonical(operand);
-          auto valIt = valueToId.find(canon);
-          Type argTy = kernelTy.getInput(m);
-          std::optional<Scheme> argScheme = getSchemeForType(argTy);
-
-          if (valIt != valueToId.end()) {
-            if (!argScheme.has_value()) {
-              return op.emitOpError()
-                     << "operand #" << m << " is secret, but pinned kernel '@"
-                     << kernel.getSymName() << "' expects non-MPC type "
-                     << argTy << " (implicit reveal is not supported)";
-            }
-            meta.operandToTrackedIdx[m] =
-                static_cast<int>(opSpec.operands.size());
-            opSpec.operands.push_back(valIt->second);
-            cand.operandSchemes.push_back(static_cast<SchemeId>(*argScheme));
-          } else if (argScheme.has_value()) {
-            return op.emitOpError()
-                   << "operand #" << m << " is not secret, but pinned kernel '@"
-                   << kernel.getSymName() << "' expects MPC type " << argTy;
-          }
-        }
-
-        for (auto [r, result] : llvm::enumerate(op.getResults())) {
-          Type resTy = kernelTy.getResult(r);
-          std::optional<Scheme> resScheme = getSchemeForType(resTy);
-          if (!resScheme.has_value()) continue;
-
-          IntegerType intTy = getSignlessCleartextIntType(resTy);
-          if (!intTy) {
-            return op.emitOpError()
-                   << "result #" << r << " of pinned kernel '@"
-                   << kernel.getSymName() << "' has unsupported type " << resTy;
-          }
-          ValueId resId = addProblemValue(
-              result, intTy.getWidth(), std::nullopt, blockWeight,
-              opSpec.name + "_r" + std::to_string(r));
-          meta.resultToTrackedIdx[r] = static_cast<int>(opSpec.results.size());
-          opSpec.results.push_back(resId);
-          cand.resultSchemes.push_back(static_cast<SchemeId>(*resScheme));
-        }
-
-        cand.cost = scaleCost(estimateKernelCost(kernel, options), blockWeight);
+        cand.name = "convert";
+        cand.operandSchemes = {static_cast<SchemeId>(*src)};
+        cand.resultSchemes = {static_cast<SchemeId>(*dst)};
+        cand.cost = scaleCost(getConversionCost(*src, *dst, bitWidth, options),
+                              blockWeight);
         opSpec.candidates.push_back(std::move(cand));
+        meta.choices.push_back({nullptr, *dst});
       } else {
-        // Unpinned operation: all operands must be tracked secret values.
-        for (auto [m, operand] : llvm::enumerate(op.getOperands())) {
-          Value canon = getCanonical(operand);
-          auto valIt = valueToId.find(canon);
-          if (valIt == valueToId.end()) {
+        // Unpinned op: collect any built-in candidates (when all operands are
+        // tracked) plus any matching module-level `mpc.kernel ... for "<op>"`.
+        if (allOperandsTracked) {
+          for (Scheme s : {Scheme::kSecretSharing, Scheme::kGarbledCircuit}) {
+            if (builtinSupportsScheme(op, s)) {
+              if (failed(addUniformBuiltinCandidate(s))) return failure();
+            }
+          }
+        }
+        auto it = targetOpKernels.find(op.getName().getStringRef());
+        if (it != targetOpKernels.end()) {
+          for (KernelOp kernel : it->second) {
+            FailureOr<bool> ok =
+                tryAddKernelCandidate(kernel, /*strictErrors=*/false);
+            if (failed(ok)) return failure();
+          }
+        }
+        if (opSpec.candidates.empty()) {
+          if (!allOperandsTracked) {
+            size_t firstPublic = 0;
+            for (size_t m = 0; m < op.getNumOperands(); ++m) {
+              if (meta.operandToTrackedIdx[m] < 0) {
+                firstPublic = m;
+                break;
+              }
+            }
             return op.emitOpError()
                    << "unpinned op mixes secret and public operands (operand #"
-                   << m
+                   << firstPublic
                    << " is not secret), which is not yet supported in MPC "
                       "partitioning (consider pinning it to an mpc.kernel)";
           }
-          meta.operandToTrackedIdx[m] =
-              static_cast<int>(opSpec.operands.size());
-          opSpec.operands.push_back(valIt->second);
-        }
-
-        for (auto [r, result] : llvm::enumerate(op.getResults())) {
-          IntegerType intTy = getSignlessCleartextIntType(result.getType());
-          if (!intTy) {
-            return op.emitOpError()
-                   << "result #" << r << " has type " << result.getType()
-                   << ", but MPC partitioning currently supports only signless "
-                      "scalar integer types";
-          }
-          ValueId resId = addProblemValue(
-              result, intTy.getWidth(), std::nullopt, blockWeight,
-              opSpec.name + "_r" + std::to_string(r));
-          meta.resultToTrackedIdx[r] = static_cast<int>(opSpec.results.size());
-          opSpec.results.push_back(resId);
-        }
-
-        unsigned bitWidth = getOpBitWidth(&op);
-        auto addUniformCandidate = [&](Scheme scheme) {
-          CandidateSpec cand;
-          cand.name = schemeName(scheme).str();
-          cand.operandSchemes.assign(opSpec.operands.size(),
-                                     static_cast<SchemeId>(scheme));
-          cand.resultSchemes.assign(opSpec.results.size(),
-                                    static_cast<SchemeId>(scheme));
-          cand.cost = scaleCost(
-              getBuiltinOpCost(&op, scheme, bitWidth, options), blockWeight);
-          opSpec.candidates.push_back(std::move(cand));
-          meta.candidateSchemes.push_back(scheme);
-        };
-
-        if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(op)) {
-          addUniformCandidate(Scheme::kSecretSharing);
-          addUniformCandidate(Scheme::kGarbledCircuit);
-        } else if (isa<arith::CmpIOp, arith::SelectOp>(op)) {
-          addUniformCandidate(Scheme::kGarbledCircuit);
-        } else if (isa<secret_sharing::AddOp, secret_sharing::SubOp,
-                       secret_sharing::MulOp>(op)) {
-          addUniformCandidate(Scheme::kSecretSharing);
-        } else if (isa<garbled_circuit::AddOp, garbled_circuit::SubOp,
-                       garbled_circuit::MulOp, garbled_circuit::CmpOp,
-                       garbled_circuit::SelectOp>(op)) {
-          addUniformCandidate(Scheme::kGarbledCircuit);
-        } else if (auto convOp = dyn_cast<ConvertOp>(op)) {
-          auto src = getSchemeForType(convOp.getInput().getType());
-          auto dst = getSchemeForType(convOp.getOutput().getType());
-          if (!src || !dst) {
-            return op.emitOpError(
-                "mpc.convert uses an MPC type not supported by MPC "
-                "partitioning");
-          }
-          CandidateSpec cand;
-          cand.name = "convert";
-          cand.operandSchemes = {static_cast<SchemeId>(*src)};
-          cand.resultSchemes = {static_cast<SchemeId>(*dst)};
-          cand.cost = scaleCost(
-              getConversionCost(*src, *dst, bitWidth, options), blockWeight);
-          opSpec.candidates.push_back(std::move(cand));
-          meta.candidateSchemes.push_back(*dst);
-        } else {
           return op.emitOpError()
                  << "unsupported secret operation in MPC partitioning "
                     "(consider pinning it to an mpc.kernel)";
@@ -911,10 +1130,8 @@ LogicalResult MPCPartitionAnalysis::analyzeFunction(
     const CandidateSpec& chosenCand = problem.ops[i].candidates[chosenK];
 
     OpAssignment assign;
-    assign.pinnedKernel = meta.pinnedKernel;
-    if (!meta.pinnedKernel) {
-      assign.scheme = meta.candidateSchemes[chosenK];
-    }
+    assign.selectedKernel = meta.choices[chosenK].kernel;
+    assign.scheme = meta.choices[chosenK].scheme;
     assign.operandSchemes.resize(meta.op->getNumOperands());
     for (size_t m = 0; m < meta.operandToTrackedIdx.size(); ++m) {
       int trackedIdx = meta.operandToTrackedIdx[m];
@@ -959,10 +1176,10 @@ std::optional<Scheme> MPCPartitionAnalysis::getScheme(Operation* op) const {
   return it->second.scheme;
 }
 
-KernelOp MPCPartitionAnalysis::getPinnedKernel(Operation* op) const {
+KernelOp MPCPartitionAnalysis::getSelectedKernel(Operation* op) const {
   auto it = allOpAssignments.find(op);
   if (it == allOpAssignments.end()) return nullptr;
-  return it->second.pinnedKernel;
+  return it->second.selectedKernel;
 }
 
 llvm::ArrayRef<Scheme> MPCPartitionAnalysis::getConversions(Value value) const {
@@ -994,8 +1211,8 @@ void MPCPartitionAnalysis::printSolution(llvm::raw_ostream& os) const {
     for (Operation* op : part->orderedOps) {
       const OpAssignment& assign = part->opAssignments.at(op);
       os << "  " << op->getName() << " -> ";
-      if (assign.pinnedKernel) {
-        KernelOp kernel = assign.pinnedKernel;
+      if (assign.selectedKernel) {
+        KernelOp kernel = assign.selectedKernel;
         os << "kernel @" << kernel.getSymName();
       } else if (assign.scheme.has_value()) {
         os << schemeName(*assign.scheme);

@@ -156,3 +156,107 @@ func.func @pin_result_type(%a: i32, %b: i32) -> i1 {
   %0 = arith.cmpi ult, %a, %b {mpc.kernel = #mpc.kernel<@mul_shared>} : i32
   return %0 : i1
 }
+
+// -----
+
+//===----------------------------------------------------------------------===//
+// mpc.convert_scheme, mpc.scheme, and mpc.kernel_candidates
+//===----------------------------------------------------------------------===//
+
+func.func @convert_scheme_on_mpc_type(%x: !secret_sharing.additive<i32>) -> !secret_sharing.additive<i32> {
+  // expected-error@+1 {{'mpc.convert_scheme' op operates on non-MPC types, but got '!secret_sharing.additive<i32>'}}
+  %0 = mpc.convert_scheme %x : !secret_sharing.additive<i32> from #mpc.scheme<"secret_sharing"> to #mpc.scheme<"garbled_circuit">
+  return %0 : !secret_sharing.additive<i32>
+}
+
+// -----
+
+func.func @empty_scheme_name(%a: i32, %b: i32) -> i32 {
+  // expected-error@+1 {{mpc.scheme name must not be empty}}
+  %0 = arith.addi %a, %b {mpc.scheme = #mpc.scheme<"">} : i32
+  return %0 : i32
+}
+
+// -----
+
+func.func @empty_kernel_candidates(%a: i32, %b: i32) -> i32 {
+  // expected-error@+1 {{mpc.kernel_candidates requires at least one candidate kernel}}
+  %0 = arith.addi %a, %b {mpc.kernel_candidates = #mpc.kernel_candidates<[]>} : i32
+  return %0 : i32
+}
+
+// -----
+
+mpc.kernel @mul_shared(%lhs: !secret_sharing.additive<i32>, %rhs: !secret_sharing.additive<i32>) -> !secret_sharing.additive<i32> {
+  %0 = secret_sharing.mul %lhs, %rhs : !secret_sharing.additive<i32>
+  mpc.yield %0 : !secret_sharing.additive<i32>
+}
+
+func.func @duplicate_kernel_candidates(%a: i32, %b: i32) -> i32 {
+  // expected-error@+1 {{duplicate candidate kernel '@mul_shared' in mpc.kernel_candidates}}
+  %0 = arith.muli %a, %b {mpc.kernel_candidates = #mpc.kernel_candidates<[@mul_shared, @mul_shared]>} : i32
+  return %0 : i32
+}
+
+// -----
+
+func.func @missing_candidate_kernel(%a: i32, %b: i32) -> i32 {
+  // expected-error@+1 {{'arith.muli' op lists candidate '@missing', which does not name an mpc.kernel in the enclosing module}}
+  %0 = arith.muli %a, %b {mpc.kernel_candidates = #mpc.kernel_candidates<[@missing]>} : i32
+  return %0 : i32
+}
+
+// -----
+
+mpc.kernel @mul_shared(%lhs: !secret_sharing.additive<i32>, %rhs: !secret_sharing.additive<i32>) -> !secret_sharing.additive<i32> {
+  %0 = secret_sharing.mul %lhs, %rhs : !secret_sharing.additive<i32>
+  mpc.yield %0 : !secret_sharing.additive<i32>
+}
+
+func.func @conflicting_scheme_and_kernel(%a: i32, %b: i32) -> i32 {
+  // expected-error@+1 {{'arith.muli' op cannot have both 'mpc.scheme' and 'mpc.kernel' attributes}}
+  %0 = arith.muli %a, %b {mpc.scheme = #mpc.scheme<"secret_sharing">, mpc.kernel = #mpc.kernel<@mul_shared>} : i32
+  return %0 : i32
+}
+
+// -----
+
+mpc.kernel @mul_shared(%lhs: !secret_sharing.additive<i32>, %rhs: !secret_sharing.additive<i32>) -> !secret_sharing.additive<i32> {
+  %0 = secret_sharing.mul %lhs, %rhs : !secret_sharing.additive<i32>
+  mpc.yield %0 : !secret_sharing.additive<i32>
+}
+
+func.func @conflicting_kernel_and_candidates(%a: i32, %b: i32) -> i32 {
+  // expected-error@+1 {{'arith.muli' op cannot have both 'mpc.kernel' and 'mpc.kernel_candidates' attributes}}
+  %0 = arith.muli %a, %b {mpc.kernel = #mpc.kernel<@mul_shared>, mpc.kernel_candidates = #mpc.kernel_candidates<[@mul_shared]>} : i32
+  return %0 : i32
+}
+
+// -----
+
+func.func @bad_scheme_attr_type(%a: i32, %b: i32) -> i32 {
+  // expected-error@+1 {{'arith.addi' op expects the 'mpc.scheme' attribute to be of the form #mpc.scheme<"...">, but found "secret_sharing"}}
+  %0 = arith.addi %a, %b {mpc.scheme = "secret_sharing"} : i32
+  return %0 : i32
+}
+
+// -----
+
+// expected-error@+1 {{'func.func' op expects the 'mpc.scheme' argument attribute to be of the form #mpc.scheme<"...">, but found "secret_sharing"}}
+func.func @bad_arg_scheme_attr(%a: i32 {mpc.scheme = "secret_sharing"}) -> i32 {
+  return %a : i32
+}
+
+// -----
+
+// expected-error@+1 {{'func.func' op expects the 'mpc.scheme' result attribute to be of the form #mpc.scheme<"...">, but found "secret_sharing"}}
+func.func @bad_result_scheme_attr(%a: i32) -> (i32 {mpc.scheme = "secret_sharing"}) {
+  return %a : i32
+}
+
+// -----
+
+// expected-error@+1 {{'mpc.kernel' op target_op must not be empty}}
+mpc.kernel @empty_target(%lhs: !secret_sharing.additive<i32>) -> !secret_sharing.additive<i32> for "" {
+  mpc.yield %lhs : !secret_sharing.additive<i32>
+}

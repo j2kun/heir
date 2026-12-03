@@ -1,6 +1,7 @@
 #ifndef LIB_DIALECT_MPC_IR_MPCOPS_TD_
 #define LIB_DIALECT_MPC_IR_MPCOPS_TD_
 
+include "lib/Dialect/MPC/IR/MPCAttributes.td"
 include "lib/Dialect/MPC/IR/MPCDialect.td"
 include "lib/Dialect/MPC/IR/MPCTypeInterfaces.td"
 include "mlir/IR/BuiltinAttributes.td"
@@ -8,6 +9,7 @@ include "mlir/IR/BuiltinTypes.td"
 include "mlir/IR/OpBase.td"
 include "mlir/IR/SymbolInterfaces.td"
 include "mlir/Interfaces/ControlFlowInterfaces.td"
+include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 
 class MPC_Op<string mnemonic, list<Trait> traits = []> :
@@ -40,6 +42,45 @@ def MPC_ConvertOp : MPC_Op<"convert", [Pure]> {
   let results = (outs MPCTypeInterface:$output);
   let assemblyFormat = [{
     $input attr-dict `:` qualified(type($input)) `to` qualified(type($output))
+  }];
+  let hasFolder = 1;
+  let hasVerifier = 1;
+}
+
+def MPC_ConvertSchemeOp : MPC_Op<"convert_scheme", [Pure, SameOperandsAndResultType]> {
+  let summary = "Record a scheme conversion on a cleartext-typed secret value";
+  let description = [{
+    `mpc.convert_scheme` marks a conversion of a secret value from one MPC
+    scheme to another while the program is still in cleartext (or
+    `!secret.secret<T>`) form, before `--mpc-implement-kernels` materializes
+    concrete scheme types and ops.
+
+    It is inserted by `--mpc-partition` (or written by hand) to make conversion
+    placement explicit in SSA form—for example, hoisted out of loops—so
+    intermediate passes can inspect or transform the partitioned IR before
+    lowering.
+
+    The input and output share the same non-MPC type. When lowered by
+    `--mpc-implement-kernels`, `mpc.convert_scheme` becomes `mpc.convert`
+    between the concrete types of `from` and `to`.
+
+    A conversion where `from == to`, or a round-trip `A -> B -> A`, folds away.
+
+    Example:
+
+    ```mlir
+    %w = mpc.convert_scheme %x : i32 from #mpc.scheme<"secret_sharing"> to #mpc.scheme<"garbled_circuit">
+    ```
+  }];
+
+  let arguments = (ins
+    AnyType:$input,
+    MPC_SchemeAttr:$from,
+    MPC_SchemeAttr:$to
+  );
+  let results = (outs AnyType:$output);
+  let assemblyFormat = [{
+    $input `:` type($output) `from` qualified($from) `to` qualified($to) attr-dict
   }];
   let hasFolder = 1;
   let hasVerifier = 1;
@@ -112,7 +153,8 @@ def MPC_KernelOp : MPC_Op<"kernel", [
   let arguments = (ins
     SymbolNameAttr:$sym_name,
     OptionalAttr<StrAttr>:$sym_visibility,
-    TypeAttrOf<FunctionType>:$function_type
+    TypeAttrOf<FunctionType>:$function_type,
+    OptionalAttr<StrAttr>:$target_op
   );
   let regions = (region SizedRegion<1>:$body);
 

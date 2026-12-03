@@ -45,4 +45,56 @@ def MPC_KernelAttr : MPC_Attr<"Kernel", "kernel", [
   let assemblyFormat = "`<` $kernel `>`";
 }
 
+def MPC_KernelCandidatesAttr : MPC_Attr<"KernelCandidates", "kernel_candidates", [
+    DeclareAttrInterfaceMethods<SymbolUserAttrInterface>
+]> {
+  let summary = "Lists candidate `mpc.kernel` implementations for an operation";
+  let description = [{
+    This attribute is attached to an operation, under the name
+    `mpc.kernel_candidates`, to give the partitioning solver a set of competing
+    `mpc.kernel` implementations to choose from.
+
+    ```mlir
+    %m = arith.minui %a, %b {
+      mpc.kernel_candidates = #mpc.kernel_candidates<[@min_gc, @min_ss]>
+    } : i32
+    ```
+
+    The list must be non-empty and contain distinct kernel names. The verifier
+    checks that every named kernel exists in the enclosing module and fits the
+    operation, under the same signature rules as `#mpc.kernel`.
+  }];
+
+  let parameters = (ins
+    ArrayRefParameter<"::mlir::FlatSymbolRefAttr", "candidate kernels">:$kernels
+  );
+  let hasCustomAssemblyFormat = 1;
+  let genVerifyDecl = 1;
+}
+
+def MPC_SchemeAttr : MPC_Attr<"Scheme", "scheme"> {
+  let summary = "Names an MPC scheme assigned to a value or operation";
+  let description = [{
+    This attribute names an MPC scheme (for example `"secret_sharing"` or
+    `"garbled_circuit"`) in a scheme-agnostic way.
+
+    Under the name `mpc.scheme`, it may be attached to:
+
+    - an operation, to constrain or record the scheme chosen for it;
+    - a `func.func` argument or result, to constrain or record the scheme of
+      that boundary value.
+
+    It is also used as the source and destination attributes of
+    `mpc.convert_scheme`.
+
+    ```mlir
+    %s = arith.addi %a, %b {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+    ```
+  }];
+
+  let parameters = (ins StringRefParameter<"MPC scheme name">:$scheme);
+  let assemblyFormat = "`<` $scheme `>`";
+  let genVerifyDecl = 1;
+}
+
 #endif  // LIB_DIALECT_MPC_IR_MPCATTRIBUTES_TD_

@@ -1,4 +1,6 @@
-// RUN: heir-opt --mpc-partition %s | FileCheck %s
+// RUN: heir-opt --mpc-partition %s | FileCheck %s --check-prefix=ANNOT
+// RUN: heir-opt --mpc-partition --mpc-partition %s | FileCheck %s --check-prefix=ANNOT
+// RUN: heir-opt --mpc-partition --mpc-implement-kernels %s | FileCheck %s
 
 !wires = !garbled_circuit.wires<i32>
 
@@ -10,6 +12,15 @@ mpc.kernel @mul_garbled(%lhs: !wires, %rhs: !wires) -> !wires {
 // A loop computing secret multiplications followed by a comparison outside
 // keeps the entire loop in secret sharing and converts the result once after
 // the loop.
+// ANNOT: func.func @for_hoists_conversion_after_loop(%[[x:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret}, %[[y:.*]]: i32 {mpc.scheme = #mpc.scheme<"garbled_circuit">, secret.secret}, %[[lb:.*]]: index, %[[ub:.*]]: index, %[[step:.*]]: index) -> (i1 {mpc.scheme = #mpc.scheme<"garbled_circuit">})
+// ANNOT: %[[r:.*]] = scf.for %{{.*}} = %[[lb]] to %[[ub]] step %[[step]] iter_args(%[[acc:.*]] = %[[x]]) -> (i32) {
+// ANNOT-NOT: mpc.convert_scheme
+// ANNOT-NEXT: %[[sq:.*]] = arith.muli %[[acc]], %[[acc]] {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+// ANNOT-NEXT: scf.yield %[[sq]] : i32
+// ANNOT-NEXT: }
+// ANNOT-NEXT: %[[rw:.*]] = mpc.convert_scheme %[[r]] : i32 from #mpc.scheme<"secret_sharing"> to #mpc.scheme<"garbled_circuit">
+// ANNOT-NEXT: %[[lt:.*]] = arith.cmpi ult, %[[rw]], %[[y]] {mpc.scheme = #mpc.scheme<"garbled_circuit">} : i32
+// ANNOT-NEXT: return %[[lt]] : i1
 // CHECK: func.func @for_hoists_conversion_after_loop(%[[x:.*]]: !additive_i32, %[[y:.*]]: !wires_i32, %[[lb:.*]]: index, %[[ub:.*]]: index, %[[step:.*]]: index) -> !wires_i1
 // CHECK: %[[r:.*]] = scf.for %{{.*}} = %[[lb]] to %[[ub]] step %[[step]] iter_args(%[[acc:.*]] = %[[x]]) -> (!additive_i32) {
 // CHECK-NOT: mpc.convert
@@ -34,6 +45,15 @@ func.func @for_hoists_conversion_after_loop(
 // by secret-sharing multiplication hoists the SS->GC conversion before the
 // loop and reuses it for both iter_arg entry and loop-invariant uses inside
 // the body.
+// ANNOT: func.func @for_hoists_entry_conversion(
+// ANNOT: %[[p:.*]] = arith.muli %{{.*}}, %{{.*}} {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+// ANNOT-NEXT: %[[pw:.*]] = mpc.convert_scheme %[[p]] : i32 from #mpc.scheme<"secret_sharing"> to #mpc.scheme<"garbled_circuit">
+// ANNOT: %[[r:.*]] = scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} iter_args(%[[acc:.*]] = %[[pw]]) -> (i32) {
+// ANNOT-NOT: mpc.convert_scheme
+// ANNOT-NEXT: %[[lt:.*]] = arith.cmpi ult, %[[acc]], %[[pw]] {mpc.scheme = #mpc.scheme<"garbled_circuit">} : i32
+// ANNOT-NEXT: %[[sel:.*]] = arith.select %[[lt]], %[[acc]], %[[pw]] {mpc.scheme = #mpc.scheme<"garbled_circuit">} : i32
+// ANNOT-NEXT: scf.yield %[[sel]] : i32
+// ANNOT-NEXT: }
 // CHECK: func.func @for_hoists_entry_conversion(%[[a:.*]]: !additive_i32, %[[b:.*]]: !additive_i32) -> !wires_i32
 // CHECK: %[[p:.*]] = secret_sharing.mul %[[a]], %[[b]] : !additive_i32
 // CHECK-NEXT: %[[pw:.*]] = mpc.convert %[[p]] : !additive_i32 to !wires_i32

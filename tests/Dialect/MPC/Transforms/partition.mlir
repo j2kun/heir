@@ -1,8 +1,15 @@
-// RUN: heir-opt --mpc-partition %s | FileCheck %s
-// RUN: heir-opt --mpc-partition="latency-weight=10.0 bandwidth-weight=0.01" %s | FileCheck %s --check-prefix=WAN
+// RUN: heir-opt --mpc-partition %s | FileCheck %s --check-prefix=ANNOT
+// RUN: heir-opt --mpc-partition --mpc-partition %s | FileCheck %s --check-prefix=ANNOT
+// RUN: heir-opt --mpc-partition --mpc-implement-kernels %s | FileCheck %s
+// RUN: heir-opt --mpc-partition="latency-weight=10.0 bandwidth-weight=0.01" --mpc-implement-kernels %s | FileCheck %s --check-prefix=WAN
 
 // Pure arithmetic polynomial f(a, b) = a * a * b + b chooses secret sharing
 // under the default LAN model.
+// ANNOT: func.func @polynomial(%[[a:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret}, %[[b:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret}) -> (i32 {mpc.scheme = #mpc.scheme<"secret_sharing">})
+// ANNOT-NEXT: %[[sq:.*]] = arith.muli %[[a]], %[[a]] {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+// ANNOT-NEXT: %[[p:.*]] = arith.muli %[[sq]], %[[b]] {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+// ANNOT-NEXT: %[[r:.*]] = arith.addi %[[p]], %[[b]] {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+// ANNOT-NEXT: return %[[r]] : i32
 // CHECK: func.func @polynomial(%[[a:.*]]: !additive_i32, %[[b:.*]]: !additive_i32) -> !additive_i32
 // CHECK-NEXT: %[[sq:.*]] = secret_sharing.mul %[[a]], %[[a]] : !additive_i32
 // CHECK-NEXT: %[[p:.*]] = secret_sharing.mul %[[sq]], %[[b]] : !additive_i32
@@ -17,6 +24,10 @@ func.func @polynomial(%a: i32 {secret.secret}, %b: i32 {secret.secret}) -> i32 {
 
 // A single addition feeding a comparison stays in garbled circuits to avoid
 // paying an additive-to-garbled conversion.
+// ANNOT: func.func @add_then_cmp(%[[a:.*]]: i32 {mpc.scheme = #mpc.scheme<"garbled_circuit">, secret.secret}, %[[b:.*]]: i32 {mpc.scheme = #mpc.scheme<"garbled_circuit">, secret.secret}, %[[c:.*]]: i32 {mpc.scheme = #mpc.scheme<"garbled_circuit">, secret.secret}) -> (i1 {mpc.scheme = #mpc.scheme<"garbled_circuit">})
+// ANNOT-NEXT: %[[sum:.*]] = arith.addi %[[a]], %[[b]] {mpc.scheme = #mpc.scheme<"garbled_circuit">} : i32
+// ANNOT-NEXT: %[[lt:.*]] = arith.cmpi ult, %[[sum]], %[[c]] {mpc.scheme = #mpc.scheme<"garbled_circuit">} : i32
+// ANNOT-NEXT: return %[[lt]] : i1
 // CHECK: func.func @add_then_cmp(%[[a:.*]]: !wires_i32, %[[b:.*]]: !wires_i32, %[[c:.*]]: !wires_i32) -> !wires_i1
 // CHECK-NEXT: %[[sum:.*]] = garbled_circuit.add %[[a]], %[[b]] : !wires_i32
 // CHECK-NEXT: %[[lt:.*]] = garbled_circuit.cmp ult, %[[sum]], %[[c]] : !wires_i32
@@ -29,6 +40,12 @@ func.func @add_then_cmp(%a: i32 {secret.secret}, %b: i32 {secret.secret}, %c: i3
 
 // A product feeding two comparisons stays in secret sharing and is converted
 // once (shared across both comparisons).
+// ANNOT: func.func @shared_conversion(%[[a:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret}, %[[b:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret}, %[[c:.*]]: i32 {mpc.scheme = #mpc.scheme<"garbled_circuit">, secret.secret}, %[[d:.*]]: i32 {mpc.scheme = #mpc.scheme<"garbled_circuit">, secret.secret}) -> (i1 {mpc.scheme = #mpc.scheme<"garbled_circuit">}, i1 {mpc.scheme = #mpc.scheme<"garbled_circuit">})
+// ANNOT-NEXT: %[[prod:.*]] = arith.muli %[[a]], %[[b]] {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+// ANNOT-NEXT: %[[prod_w:.*]] = mpc.convert_scheme %[[prod]] : i32 from #mpc.scheme<"secret_sharing"> to #mpc.scheme<"garbled_circuit">
+// ANNOT-NEXT: %[[lt0:.*]] = arith.cmpi ult, %[[prod_w]], %[[c]] {mpc.scheme = #mpc.scheme<"garbled_circuit">} : i32
+// ANNOT-NEXT: %[[lt1:.*]] = arith.cmpi ult, %[[prod_w]], %[[d]] {mpc.scheme = #mpc.scheme<"garbled_circuit">} : i32
+// ANNOT-NEXT: return %[[lt0]], %[[lt1]] : i1, i1
 // CHECK: func.func @shared_conversion(%[[a:.*]]: !additive_i32, %[[b:.*]]: !additive_i32, %[[c:.*]]: !wires_i32, %[[d:.*]]: !wires_i32) -> (!wires_i1, !wires_i1)
 // CHECK-NEXT: %[[prod:.*]] = secret_sharing.mul %[[a]], %[[b]] : !additive_i32
 // CHECK-NEXT: %[[prod_w:.*]] = mpc.convert %[[prod]] : !additive_i32 to !wires_i32
@@ -47,6 +64,10 @@ func.func @shared_conversion(
 // Unpinned nearest-neighbor selects secret sharing for distance arithmetic,
 // garbled circuits for comparison and selection, and inserts two conversions
 // on the distances while taking labels directly as garbled wires.
+// ANNOT: func.func @nearest_neighbor_unpinned(
+// ANNOT-COUNT-2: mpc.convert_scheme %{{.*}} : i32 from #mpc.scheme<"secret_sharing"> to #mpc.scheme<"garbled_circuit">
+// ANNOT: arith.cmpi ult, %{{.*}}, %{{.*}} {mpc.scheme = #mpc.scheme<"garbled_circuit">} : i32
+// ANNOT: arith.select %{{.*}}, %{{.*}}, %{{.*}} {mpc.scheme = #mpc.scheme<"garbled_circuit">} : i32
 // CHECK: func.func @nearest_neighbor_unpinned(%[[qx:.*]]: !additive_i32, %[[qy:.*]]: !additive_i32, %[[x0:.*]]: !additive_i32, %[[y0:.*]]: !additive_i32, %[[l0:.*]]: !wires_i32, %[[x1:.*]]: !additive_i32, %[[y1:.*]]: !additive_i32, %[[l1:.*]]: !wires_i32) -> !wires_i32
 // CHECK: secret_sharing.sub
 // CHECK: secret_sharing.mul
@@ -76,7 +97,17 @@ func.func @nearest_neighbor_unpinned(
   return %label : i32
 }
 
-// `secret.generic` regions are partitioned and unwrapped into scheme ops.
+// `secret.generic` regions stay intact after `--mpc-partition` (with
+// `mpc.convert_scheme` placed inside the body) and are unwrapped into scheme
+// ops by `--mpc-implement-kernels`.
+// ANNOT: func.func @secret_generic(%[[a:.*]]: !secret.secret<i32> {mpc.scheme = #mpc.scheme<"secret_sharing">}, %[[b:.*]]: !secret.secret<i32> {mpc.scheme = #mpc.scheme<"secret_sharing">}) -> (!secret.secret<i1> {mpc.scheme = #mpc.scheme<"garbled_circuit">})
+// ANNOT: secret.generic(%[[a]]: !secret.secret<i32>, %[[b]]: !secret.secret<i32>)
+// ANNOT: ^body(%[[x:.*]]: i32, %[[y:.*]]: i32):
+// ANNOT-NEXT: %[[x_gc:.*]] = mpc.convert_scheme %[[x]] : i32 from #mpc.scheme<"secret_sharing"> to #mpc.scheme<"garbled_circuit">
+// ANNOT-NEXT: %[[p:.*]] = arith.muli %[[x]], %[[y]] {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+// ANNOT-NEXT: %[[p_gc:.*]] = mpc.convert_scheme %[[p]] : i32 from #mpc.scheme<"secret_sharing"> to #mpc.scheme<"garbled_circuit">
+// ANNOT-NEXT: %[[c:.*]] = arith.cmpi ult, %[[p_gc]], %[[x_gc]] {mpc.scheme = #mpc.scheme<"garbled_circuit">} : i32
+// ANNOT-NEXT: secret.yield %[[c]] : i1
 // CHECK: func.func @secret_generic(%[[a:.*]]: !additive_i32, %[[b:.*]]: !additive_i32) -> !wires_i1
 // CHECK-NOT: secret.generic
 // CHECK: %[[a_w:.*]] = mpc.convert %[[a]] : !additive_i32 to !wires_i32
@@ -95,6 +126,9 @@ func.func @secret_generic(%a: !secret.secret<i32>, %b: !secret.secret<i32>) -> !
 }
 
 // Pure plaintext functions are left untouched.
+// ANNOT: func.func @plaintext(%[[a:.*]]: i32, %[[b:.*]]: i32) -> i32
+// ANNOT-NEXT: %[[s:.*]] = arith.addi %[[a]], %[[b]] : i32
+// ANNOT-NEXT: return %[[s]] : i32
 // CHECK: func.func @plaintext(%[[a:.*]]: i32, %[[b:.*]]: i32) -> i32
 // CHECK-NEXT: %[[s:.*]] = arith.addi %[[a]], %[[b]] : i32
 // CHECK-NEXT: return %[[s]] : i32

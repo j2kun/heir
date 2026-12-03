@@ -28,11 +28,27 @@ cc_test(
 )
 
 cc_library(
+    name = "MPCSchemes",
+    srcs = ["MPCSchemes.cpp"],
+    hdrs = ["MPCSchemes.h"],
+    deps = [
+        "@heir//lib/Dialect/GarbledCircuit/IR:Dialect",
+        "@heir//lib/Dialect/MPC/IR:Dialect",
+        "@heir//lib/Dialect/MPC/IR:TypeInterfaces",
+        "@heir//lib/Dialect/Secret/IR:Dialect",
+        "@heir//lib/Dialect/SecretSharing/IR:Dialect",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+    ],
+)
+
+cc_library(
     name = "MPCPartitionAnalysis",
     srcs = ["MPCPartitionAnalysis.cpp"],
     hdrs = ["MPCPartitionAnalysis.h"],
     deps = [
         ":MPCPartitionSolver",
+        ":MPCSchemes",
         "@heir//lib/Analysis/SecretnessAnalysis",
         "@heir//lib/Dialect/GarbledCircuit/IR:Dialect",
         "@heir//lib/Dialect/MPC/IR:Dialect",

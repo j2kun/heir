@@ -3,6 +3,8 @@
 
 // IWYU pragma: begin_keep
 #include "lib/Dialect/MPC/IR/MPCDialect.h"
+#include "llvm/include/llvm/ADT/ArrayRef.h"          // from @llvm-project
+#include "llvm/include/llvm/ADT/StringRef.h"         // from @llvm-project
 #include "mlir/include/mlir/IR/BuiltinAttributes.h"  // from @llvm-project
 #include "mlir/include/mlir/IR/SymbolTable.h"        // from @llvm-project
 // IWYU pragma: end_keep

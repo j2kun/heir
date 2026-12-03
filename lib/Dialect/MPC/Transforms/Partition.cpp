@@ -4,9 +4,10 @@
 #include <utility>
 
 #include "lib/Analysis/MPCPartitionAnalysis/MPCPartitionAnalysis.h"
+#include "lib/Analysis/MPCPartitionAnalysis/MPCSchemes.h"
 #include "lib/Dialect/GarbledCircuit/IR/GarbledCircuitDialect.h"
 #include "lib/Dialect/GarbledCircuit/IR/GarbledCircuitOps.h"
-#include "lib/Dialect/GarbledCircuit/IR/GarbledCircuitTypes.h"
+#include "lib/Dialect/MPC/IR/MPCAttributes.h"
 #include "lib/Dialect/MPC/IR/MPCDialect.h"
 #include "lib/Dialect/MPC/IR/MPCOps.h"
 #include "lib/Dialect/MPC/IR/MPCTypeInterfaces.h"
@@ -18,22 +19,20 @@
 #include "llvm/include/llvm/ADT/ArrayRef.h"             // from @llvm-project
 #include "llvm/include/llvm/ADT/DenseMap.h"             // from @llvm-project
 #include "llvm/include/llvm/ADT/STLExtras.h"            // from @llvm-project
+#include "llvm/include/llvm/ADT/SmallPtrSet.h"          // from @llvm-project
 #include "llvm/include/llvm/ADT/SmallVector.h"          // from @llvm-project
-#include "llvm/include/llvm/ADT/TypeSwitch.h"           // from @llvm-project
 #include "llvm/include/llvm/Support/Casting.h"          // from @llvm-project
 #include "llvm/include/llvm/Support/Debug.h"            // from @llvm-project
-#include "mlir/include/mlir/Dialect/Arith/IR/Arith.h"   // from @llvm-project
 #include "mlir/include/mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
 #include "mlir/include/mlir/IR/Builders.h"              // from @llvm-project
+#include "mlir/include/mlir/IR/BuiltinAttributes.h"     // from @llvm-project
 #include "mlir/include/mlir/IR/BuiltinOps.h"            // from @llvm-project
-#include "mlir/include/mlir/IR/BuiltinTypes.h"          // from @llvm-project
-#include "mlir/include/mlir/IR/IRMapping.h"             // from @llvm-project
 #include "mlir/include/mlir/IR/Location.h"              // from @llvm-project
+#include "mlir/include/mlir/IR/MLIRContext.h"           // from @llvm-project
 #include "mlir/include/mlir/IR/Operation.h"             // from @llvm-project
 #include "mlir/include/mlir/IR/Region.h"                // from @llvm-project
 #include "mlir/include/mlir/IR/Types.h"                 // from @llvm-project
 #include "mlir/include/mlir/IR/Value.h"                 // from @llvm-project
-#include "mlir/include/mlir/IR/ValueRange.h"            // from @llvm-project
 #include "mlir/include/mlir/Interfaces/ControlFlowInterfaces.h"  // from @llvm-project
 #include "mlir/include/mlir/Support/LLVM.h"           // from @llvm-project
 #include "mlir/include/mlir/Support/LogicalResult.h"  // from @llvm-project
@@ -49,196 +48,182 @@ namespace mpc {
 
 namespace {
 
-Type unwrapCleartextType(Type type) {
-  if (auto secretTy = dyn_cast<secret::SecretType>(type)) {
-    return secretTy.getValueType();
-  }
-  if (auto mpcTy = dyn_cast<MPCTypeInterface>(type)) {
-    return mpcTy.getCleartextType();
-  }
-  return type;
-}
-
 bool isRegionBranchTerminatorOfParent(Operation* op) {
   Operation* parent = op->getParentOp();
   return isa<RegionBranchTerminatorOpInterface>(op) && parent &&
          isa<RegionBranchOpInterface>(parent);
 }
 
-FailureOr<Value> lowerBuiltinOp(Operation* op, Scheme scheme,
-                                ValueRange operands, OpBuilder& b) {
-  Location loc = op->getLoc();
-  return llvm::TypeSwitch<Operation*, FailureOr<Value>>(op)
-      .Case<arith::AddIOp, secret_sharing::AddOp, garbled_circuit::AddOp>(
-          [&](auto) -> Value {
-            if (scheme == Scheme::kSecretSharing) {
-              return secret_sharing::AddOp::create(b, loc, operands[0],
-                                                   operands[1])
-                  .getOutput();
-            }
-            return garbled_circuit::AddOp::create(b, loc, operands[0],
-                                                  operands[1])
-                .getOutput();
-          })
-      .Case<arith::SubIOp, secret_sharing::SubOp, garbled_circuit::SubOp>(
-          [&](auto) -> Value {
-            if (scheme == Scheme::kSecretSharing) {
-              return secret_sharing::SubOp::create(b, loc, operands[0],
-                                                   operands[1])
-                  .getOutput();
-            }
-            return garbled_circuit::SubOp::create(b, loc, operands[0],
-                                                  operands[1])
-                .getOutput();
-          })
-      .Case<arith::MulIOp, secret_sharing::MulOp, garbled_circuit::MulOp>(
-          [&](auto) -> Value {
-            if (scheme == Scheme::kSecretSharing) {
-              return secret_sharing::MulOp::create(b, loc, operands[0],
-                                                   operands[1])
-                  .getOutput();
-            }
-            return garbled_circuit::MulOp::create(b, loc, operands[0],
-                                                  operands[1])
-                .getOutput();
-          })
-      .Case<arith::CmpIOp, garbled_circuit::CmpOp>([&](auto cmpOp) -> Value {
-        Type bitType =
-            garbled_circuit::getGarbledBitType(operands[0].getType());
-        return garbled_circuit::CmpOp::create(b, loc, bitType,
-                                              cmpOp.getPredicate(), operands[0],
-                                              operands[1])
-            .getOutput();
-      })
-      .Case<arith::SelectOp, garbled_circuit::SelectOp>([&](auto) -> Value {
-        return garbled_circuit::SelectOp::create(b, loc, operands[1].getType(),
-                                                 operands[0], operands[1],
-                                                 operands[2])
-            .getOutput();
-      })
-      .Case<ConvertOp>([&](ConvertOp convOp) -> Value {
-        Type dstType = convOp.getOutput().getType();
-        if (operands[0].getType() == dstType) return operands[0];
-        return ConvertOp::create(b, loc, dstType, operands[0]).getOutput();
-      })
-      .Default([&](Operation* unsupported) -> FailureOr<Value> {
-        return unsupported->emitOpError(
-            "cannot lower unpinned operation in mpc-partition");
-      });
+bool isAlreadyConcreteMPCOp(Operation* op) {
+  return isa<ConvertOp, ConvertSchemeOp, secret_sharing::AddOp,
+             secret_sharing::SubOp, secret_sharing::MulOp,
+             garbled_circuit::AddOp, garbled_circuit::SubOp,
+             garbled_circuit::MulOp, garbled_circuit::CmpOp,
+             garbled_circuit::SelectOp>(op);
 }
 
-LogicalResult rewriteFunction(func::FuncOp funcOp,
-                              const FunctionPartition& partition) {
-  // Snapshot top-level ops before mutating the block so we do not revisit
-  // newly inserted ops.
+Value emitConversion(OpBuilder& b, Location loc, Value srcVal, Scheme srcScheme,
+                     Scheme dstScheme) {
+  if (isa<MPCTypeInterface>(srcVal.getType())) {
+    Type dstType =
+        getTypeForScheme(unwrapCleartextType(srcVal.getType()), dstScheme);
+    return ConvertOp::create(b, loc, dstType, srcVal).getOutput();
+  }
+  MLIRContext* ctx = b.getContext();
+  return ConvertSchemeOp::create(b, loc, srcVal, getSchemeAttr(ctx, srcScheme),
+                                 getSchemeAttr(ctx, dstScheme))
+      .getOutput();
+}
+
+struct ConversionUsage {
+  bool usedOutsideGeneric = false;
+  SmallPtrSet<Operation*, 2> usingGenerics;
+};
+
+LogicalResult annotateFunction(func::FuncOp funcOp,
+                               const FunctionPartition& partition) {
+  MLIRContext* ctx = funcOp.getContext();
+
+  // Compute where each required `(canonicalValue, dstScheme)` conversion is
+  // consumed so we can place `mpc.convert_scheme` inside a `secret.generic`
+  // when all uses stay within that single generic, and outside otherwise.
+  DenseMap<std::pair<Value, int>, ConversionUsage> convUsage;
+  auto recordDemand = [&](Value val, Scheme needScheme, Operation* userOp) {
+    Value canon = partition.getCanonicalValue(val);
+    auto nativeIt = partition.valueNativeScheme.find(canon);
+    if (nativeIt == partition.valueNativeScheme.end()) return;
+    if (nativeIt->second == needScheme) return;
+    ConversionUsage& usage = convUsage[{canon, static_cast<int>(needScheme)}];
+    if (auto genericOp = userOp->getParentOfType<secret::GenericOp>()) {
+      usage.usingGenerics.insert(genericOp.getOperation());
+    } else {
+      usage.usedOutsideGeneric = true;
+    }
+  };
+
+  for (Operation* op : partition.orderedOps) {
+    const OpAssignment& assign = partition.opAssignments.at(op);
+    for (auto [m, operand] : llvm::enumerate(op->getOperands())) {
+      if (assign.operandSchemes[m].has_value()) {
+        recordDemand(operand, *assign.operandSchemes[m], op);
+      }
+    }
+  }
+  funcOp.walk([&](Operation* op) {
+    if (auto regionBranchOp = dyn_cast<RegionBranchOpInterface>(op)) {
+      RegionBranchSuccessorMapping operandToInputs;
+      regionBranchOp.getSuccessorOperandInputMapping(operandToInputs);
+      for (auto& [operand, inputs] : operandToInputs) {
+        if (inputs.empty()) continue;
+        auto targetIt = partition.valueNativeScheme.find(inputs.front());
+        if (targetIt == partition.valueNativeScheme.end()) continue;
+        recordDemand(operand->get(), targetIt->second, operand->getOwner());
+      }
+    } else if (auto returnOp = dyn_cast<func::ReturnOp>(op)) {
+      for (auto [resIdx, retVal] : llvm::enumerate(returnOp.getOperands())) {
+        Value canon = partition.getCanonicalValue(retVal);
+        auto nativeIt = partition.valueNativeScheme.find(canon);
+        if (nativeIt == partition.valueNativeScheme.end()) continue;
+        std::optional<Scheme> reqScheme =
+            getSchemeForType(funcOp.getResultTypes()[resIdx]);
+        if (!reqScheme) {
+          reqScheme = parseSchemeAttr(funcOp.getResultAttrOfType<SchemeAttr>(
+              resIdx, MPCDialect::kSchemeAttrName));
+        }
+        recordDemand(retVal, reqScheme.value_or(nativeIt->second), returnOp);
+      }
+    }
+  });
+
+  // Snapshot top-level ops before mutating the block so newly inserted
+  // conversion ops are not revisited.
   SmallVector<Operation*> topLevelOps;
   for (Operation& op : funcOp.front()) {
     topLevelOps.push_back(&op);
   }
 
-  // Maps (canonical original Value, scheme) -> lowered Value in that scheme.
-  DenseMap<std::pair<Value, int>, Value> valueMap;
-  SmallVector<Operation*> opsToErase;
-  OpBuilder b(funcOp.getContext());
+  using ValueMap = DenseMap<std::pair<Value, int>, Value>;
+  ValueMap outerValueMap;
+  SmallVector<std::pair<Value, int>> outerConversionOrder;
+  DenseMap<Operation*, SmallVector<std::pair<Value, Scheme>>>
+      deferredGenericConversions;
+  OpBuilder b(ctx);
+
+  auto genericCapturesCanonical = [&](secret::GenericOp genericOp,
+                                      Value canonVal) -> bool {
+    for (Value input : genericOp.getInputs()) {
+      if (partition.getCanonicalValue(input) == canonVal) return true;
+    }
+    return false;
+  };
 
   auto registerValueAndConversions = [&](Value origCanonicalVal,
-                                         Value nativeVal, Scheme nativeScheme,
-                                         Location loc) {
-    valueMap[{origCanonicalVal, static_cast<int>(nativeScheme)}] = nativeVal;
+                                         Value valueInScope,
+                                         Scheme nativeScheme, Location loc,
+                                         ValueMap& activeMap,
+                                         secret::GenericOp activeGeneric) {
+    activeMap[{origCanonicalVal, static_cast<int>(nativeScheme)}] =
+        valueInScope;
     auto convIt = partition.valueConversions.find(origCanonicalVal);
     if (convIt == partition.valueConversions.end()) return;
-    Type cleartextTy = unwrapCleartextType(nativeVal.getType());
     for (Scheme dstScheme : convIt->second) {
       if (dstScheme == nativeScheme) continue;
-      Type dstType = getTypeForScheme(cleartextTy, dstScheme);
-      Value converted =
-          ConvertOp::create(b, loc, dstType, nativeVal).getOutput();
-      valueMap[{origCanonicalVal, static_cast<int>(dstScheme)}] = converted;
-    }
-  };
-
-  auto lowerTrackedOp = [&](Operation* op, const OpAssignment& assign,
-                            bool recordForErase) -> LogicalResult {
-    SmallVector<Value> loweredOperands;
-    loweredOperands.reserve(op->getNumOperands());
-    for (auto [m, operand] : llvm::enumerate(op->getOperands())) {
-      if (assign.operandSchemes[m].has_value()) {
-        Value canon = partition.getCanonicalValue(operand);
-        Value mapped = valueMap.lookup(
-            {canon, static_cast<int>(*assign.operandSchemes[m])});
-        if (!mapped) {
-          return op->emitOpError()
-                 << "internal error: missing lowered operand #" << m;
+      const ConversionUsage& usage =
+          convUsage.lookup({origCanonicalVal, static_cast<int>(dstScheme)});
+      if (activeGeneric) {
+        if (!usage.usingGenerics.contains(activeGeneric.getOperation())) {
+          continue;
         }
-        loweredOperands.push_back(mapped);
       } else {
-        loweredOperands.push_back(operand);
+        if (!usage.usedOutsideGeneric && usage.usingGenerics.size() == 1) {
+          auto onlyGeneric =
+              cast<secret::GenericOp>(*usage.usingGenerics.begin());
+          if (genericCapturesCanonical(onlyGeneric, origCanonicalVal)) {
+            deferredGenericConversions[onlyGeneric.getOperation()].push_back(
+                {origCanonicalVal, dstScheme});
+            continue;
+          }
+        }
+      }
+      Value converted =
+          emitConversion(b, loc, valueInScope, nativeScheme, dstScheme);
+      auto key = std::make_pair(origCanonicalVal, static_cast<int>(dstScheme));
+      activeMap[key] = converted;
+      if (!activeGeneric) {
+        outerConversionOrder.push_back(key);
       }
     }
-
-    SmallVector<Value> loweredResults;
-    if (assign.pinnedKernel) {
-      IRMapping mapping;
-      KernelOp kernel = assign.pinnedKernel;
-      Block& kernelBody = kernel.getBody().front();
-      for (auto [arg, val] :
-           llvm::zip(kernelBody.getArguments(), loweredOperands)) {
-        mapping.map(arg, val);
-      }
-      for (Operation& bodyOp : kernelBody.without_terminator()) {
-        b.clone(bodyOp, mapping);
-      }
-      auto yieldOp = cast<YieldOp>(kernelBody.getTerminator());
-      for (Value yieldVal : yieldOp.getValues()) {
-        loweredResults.push_back(mapping.lookupOrDefault(yieldVal));
-      }
-    } else {
-      if (!assign.scheme.has_value()) {
-        return op->emitOpError("internal error: missing selected scheme");
-      }
-      FailureOr<Value> lowered =
-          lowerBuiltinOp(op, *assign.scheme, loweredOperands, b);
-      if (failed(lowered)) return failure();
-      loweredResults.push_back(*lowered);
-    }
-
-    for (auto [r, origRes] : llvm::enumerate(op->getResults())) {
-      Value newRes = loweredResults[r];
-      if (assign.resultSchemes[r].has_value()) {
-        registerValueAndConversions(origRes, newRes, *assign.resultSchemes[r],
-                                    op->getLoc());
-      } else {
-        origRes.replaceAllUsesWith(newRes);
-      }
-    }
-
-    if (recordForErase) {
-      opsToErase.push_back(op);
-    }
-    return success();
   };
 
-  // 1. Update function arguments and insert any input conversions at the start
-  // of the entry block.
-  SmallVector<Type> newInputTypes = llvm::to_vector(funcOp.getArgumentTypes());
+  auto lookupInScope = [&](Value canon, Scheme scheme,
+                           const ValueMap& activeMap) -> Value {
+    if (Value v = activeMap.lookup({canon, static_cast<int>(scheme)})) {
+      return v;
+    }
+    return outerValueMap.lookup({canon, static_cast<int>(scheme)});
+  };
+
+  // 1. Annotate secret function arguments and insert any entry conversions.
   b.setInsertionPointToStart(&funcOp.front());
   for (auto [idx, arg] : llvm::enumerate(funcOp.getArguments())) {
     auto schemeIt = partition.valueNativeScheme.find(arg);
     if (schemeIt == partition.valueNativeScheme.end()) continue;
 
     Scheme nativeScheme = schemeIt->second;
-    Type cleartextTy = unwrapCleartextType(arg.getType());
-    Type newArgTy = getTypeForScheme(cleartextTy, nativeScheme);
-    newInputTypes[idx] = newArgTy;
-    arg.setType(newArgTy);
-    funcOp.removeArgAttr(idx, secret::SecretDialect::kArgSecretAttrName);
-    registerValueAndConversions(arg, arg, nativeScheme, funcOp.getLoc());
+    if (!isa<MPCTypeInterface>(arg.getType())) {
+      funcOp.setArgAttr(idx, MPCDialect::kSchemeAttrName,
+                        getSchemeAttr(ctx, nativeScheme));
+    }
+    registerValueAndConversions(arg, arg, nativeScheme, funcOp.getLoc(),
+                                outerValueMap, /*activeGeneric=*/nullptr);
   }
 
-  // 2. Recursively rewrite operations across top-level blocks, unwrapped
-  // secret.generic bodies, and RegionBranchOpInterface regions.
-  std::function<LogicalResult(ArrayRef<Operation*>, Operation*)> rewriteOps =
-      [&](ArrayRef<Operation*> ops, Operation* unwrapTarget) -> LogicalResult {
+  // 2. Recursively annotate operations across top-level blocks, secret.generic
+  // bodies, and RegionBranchOpInterface regions.
+  std::function<LogicalResult(ArrayRef<Operation*>, ValueMap&,
+                              secret::GenericOp)>
+      annotateOps = [&](ArrayRef<Operation*> ops, ValueMap& activeMap,
+                        secret::GenericOp activeGeneric) -> LogicalResult {
     for (Operation* op : ops) {
       if (isa<secret::YieldOp>(op) || isRegionBranchTerminatorOfParent(op)) {
         continue;
@@ -246,43 +231,106 @@ LogicalResult rewriteFunction(func::FuncOp funcOp,
 
       if (auto genericOp = dyn_cast<secret::GenericOp>(op)) {
         Block* genericBody = genericOp.getBody();
-        // Point uses of non-secret block args at the outer operand before
-        // moving public ops or RegionBranchOps out of the generic body.
-        for (auto [argIdx, bodyArg] :
-             llvm::enumerate(genericBody->getArguments())) {
-          Value outer = genericOp.getOperand(argIdx);
-          if (!partition.valueNativeScheme.contains(
-                  partition.getCanonicalValue(outer))) {
-            bodyArg.replaceAllUsesWith(outer);
-          }
-        }
-
         SmallVector<Operation*> innerOps;
         for (Operation& innerOp : genericBody->without_terminator()) {
           innerOps.push_back(&innerOp);
         }
-        if (failed(rewriteOps(innerOps, /*unwrapTarget=*/genericOp))) {
+
+        ValueMap innerMap;
+        for (auto [argIdx, bodyArg] :
+             llvm::enumerate(genericBody->getArguments())) {
+          Value outer = genericOp.getOperand(argIdx);
+          Value canon = partition.getCanonicalValue(outer);
+          auto schemeIt = partition.valueNativeScheme.find(canon);
+          if (schemeIt == partition.valueNativeScheme.end()) continue;
+          innerMap[{canon, static_cast<int>(schemeIt->second)}] = bodyArg;
+        }
+
+        // Emit conversions deferred into this single secret.generic at block
+        // entry.
+        b.setInsertionPointToStart(genericBody);
+        auto defIt = deferredGenericConversions.find(genericOp.getOperation());
+        if (defIt != deferredGenericConversions.end()) {
+          for (auto [canonVal, dstScheme] : defIt->second) {
+            Scheme nativeScheme = partition.valueNativeScheme.at(canonVal);
+            Value bodyArg =
+                innerMap.lookup({canonVal, static_cast<int>(nativeScheme)});
+            if (!bodyArg) {
+              return genericOp.emitOpError(
+                  "internal error: missing secret.generic block argument for "
+                  "deferred conversion");
+            }
+            Value converted = emitConversion(b, genericOp.getLoc(), bodyArg,
+                                             nativeScheme, dstScheme);
+            innerMap[{canonVal, static_cast<int>(dstScheme)}] = converted;
+          }
+        }
+
+        // Make any outer conversions needed inside this generic available as
+        // block arguments (when secret-typed) or directly (when ambient).
+        for (const auto& key : outerConversionOrder) {
+          auto usageIt = convUsage.find(key);
+          if (usageIt == convUsage.end() ||
+              !usageIt->second.usingGenerics.contains(
+                  genericOp.getOperation())) {
+            continue;
+          }
+          if (innerMap.contains(key)) continue;
+          Value outerConv = outerValueMap.lookup(key);
+          if (!outerConv) continue;
+          if (auto secretTy =
+                  dyn_cast<secret::SecretType>(outerConv.getType())) {
+            genericOp.getInputsMutable().append(outerConv);
+            BlockArgument newArg = genericBody->addArgument(
+                secretTy.getValueType(), genericOp.getLoc());
+            innerMap[key] = newArg;
+          } else {
+            innerMap[key] = outerConv;
+          }
+        }
+
+        if (failed(annotateOps(innerOps, innerMap, genericOp))) {
           return failure();
         }
 
+        // Register generic results in outerValueMap and emit any post-generic
+        // conversions needed by outside consumers.
         auto yieldOp = cast<secret::YieldOp>(genericBody->getTerminator());
+        b.setInsertionPointAfter(genericOp);
         for (auto [resIdx, yieldVal] : llvm::enumerate(yieldOp.getOperands())) {
-          if (!partition.valueNativeScheme.contains(
-                  partition.getCanonicalValue(yieldVal))) {
-            genericOp.getResult(resIdx).replaceAllUsesWith(yieldVal);
+          Value canon = partition.getCanonicalValue(yieldVal);
+          auto schemeIt = partition.valueNativeScheme.find(canon);
+          if (schemeIt == partition.valueNativeScheme.end()) continue;
+          Scheme nativeScheme = schemeIt->second;
+          Value res = genericOp.getResult(resIdx);
+          outerValueMap[{canon, static_cast<int>(nativeScheme)}] = res;
+
+          auto convIt = partition.valueConversions.find(canon);
+          if (convIt == partition.valueConversions.end()) continue;
+          for (Scheme dstScheme : convIt->second) {
+            if (dstScheme == nativeScheme) continue;
+            if (outerValueMap.contains({canon, static_cast<int>(dstScheme)})) {
+              continue;
+            }
+            const ConversionUsage& usage =
+                convUsage.lookup({canon, static_cast<int>(dstScheme)});
+            bool usedOutsideThisGeneric =
+                usage.usedOutsideGeneric ||
+                llvm::any_of(usage.usingGenerics, [&](Operation* g) {
+                  return g != genericOp.getOperation();
+                });
+            if (!usedOutsideThisGeneric) continue;
+            Value converted = emitConversion(b, genericOp.getLoc(), res,
+                                             nativeScheme, dstScheme);
+            auto key = std::make_pair(canon, static_cast<int>(dstScheme));
+            outerValueMap[key] = converted;
+            outerConversionOrder.push_back(key);
           }
         }
-        opsToErase.push_back(genericOp);
         continue;
       }
 
       if (auto regionBranchOp = dyn_cast<RegionBranchOpInterface>(op)) {
-        if (unwrapTarget) {
-          op->moveBefore(unwrapTarget);
-        }
-
-        // Snapshot each region's original ops before inserting block-arg
-        // conversions at block entry.
         SmallVector<SmallVector<Operation*>> regionOrigOps;
         regionOrigOps.reserve(op->getNumRegions());
         for (Region& region : op->getRegions()) {
@@ -295,43 +343,38 @@ LogicalResult rewriteFunction(func::FuncOp funcOp,
           regionOrigOps.push_back(std::move(rOps));
         }
 
-        // Materialize secret region block arguments and any in-region
-        // conversions on them.
+        // Register secret region block arguments and insert any conversions on
+        // them at block entry.
         for (Region& region : op->getRegions()) {
           if (region.empty()) continue;
           b.setInsertionPointToStart(&region.front());
           for (BlockArgument arg : region.front().getArguments()) {
             auto schemeIt = partition.valueNativeScheme.find(arg);
             if (schemeIt == partition.valueNativeScheme.end()) continue;
-            Scheme nativeScheme = schemeIt->second;
-            Type newArgTy = getTypeForScheme(unwrapCleartextType(arg.getType()),
-                                             nativeScheme);
-            arg.setType(newArgTy);
-            registerValueAndConversions(arg, arg, nativeScheme, op->getLoc());
+            registerValueAndConversions(arg, arg, schemeIt->second,
+                                        op->getLoc(), activeMap, activeGeneric);
           }
         }
 
-        // Recursively rewrite each region's body in place.
+        // Recursively annotate each region's body in place.
         for (size_t r = 0; r < op->getNumRegions(); ++r) {
-          if (failed(rewriteOps(regionOrigOps[r], /*unwrapTarget=*/nullptr))) {
+          if (failed(annotateOps(regionOrigOps[r], activeMap, activeGeneric))) {
             return failure();
           }
         }
 
-        // Materialize secret op results and any post-op conversions on them.
+        // Register secret op results and insert any post-op conversions.
         b.setInsertionPointAfter(op);
         for (OpResult res : op->getResults()) {
           auto schemeIt = partition.valueNativeScheme.find(res);
           if (schemeIt == partition.valueNativeScheme.end()) continue;
-          Scheme nativeScheme = schemeIt->second;
-          Type newResTy = getTypeForScheme(unwrapCleartextType(res.getType()),
-                                           nativeScheme);
-          res.setType(newResTy);
-          registerValueAndConversions(res, res, nativeScheme, op->getLoc());
+          registerValueAndConversions(res, res, schemeIt->second, op->getLoc(),
+                                      activeMap, activeGeneric);
         }
 
         // Rewrite all secret forwarding operands (both entry operands on the
-        // RegionBranchOp and terminator operands inside its regions).
+        // RegionBranchOp and terminator operands inside its regions) to the
+        // scheme of their target equivalence class.
         RegionBranchSuccessorMapping operandToInputs;
         regionBranchOp.getSuccessorOperandInputMapping(operandToInputs);
         for (auto& [operand, inputs] : operandToInputs) {
@@ -340,75 +383,90 @@ LogicalResult rewriteFunction(func::FuncOp funcOp,
           if (targetIt == partition.valueNativeScheme.end()) continue;
           Scheme targetScheme = targetIt->second;
           Value canonSrc = partition.getCanonicalValue(operand->get());
-          Value loweredSrc =
-              valueMap.lookup({canonSrc, static_cast<int>(targetScheme)});
-          if (!loweredSrc) {
+          Value mappedSrc = lookupInScope(canonSrc, targetScheme, activeMap);
+          if (!mappedSrc) {
             return operand->getOwner()->emitOpError()
-                   << "internal error: missing lowered forwarding operand #"
+                   << "internal error: missing converted forwarding operand #"
                    << operand->getOperandNumber();
           }
-          operand->set(loweredSrc);
+          if (mappedSrc != operand->get()) {
+            operand->set(mappedSrc);
+          }
         }
         continue;
       }
 
       if (auto returnOp = dyn_cast<func::ReturnOp>(op)) {
-        SmallVector<Type> newResultTypes;
-        newResultTypes.reserve(returnOp.getNumOperands());
         for (auto [resIdx, retVal] : llvm::enumerate(returnOp.getOperands())) {
           Value canon = partition.getCanonicalValue(retVal);
           auto schemeIt = partition.valueNativeScheme.find(canon);
-          if (schemeIt != partition.valueNativeScheme.end()) {
-            Scheme targetScheme =
-                getSchemeForType(funcOp.getResultTypes()[resIdx])
-                    .value_or(schemeIt->second);
-            Value loweredRet =
-                valueMap.lookup({canon, static_cast<int>(targetScheme)});
-            if (!loweredRet) {
-              return returnOp.emitOpError()
-                     << "internal error: missing lowered return value #"
-                     << resIdx;
-            }
-            returnOp.setOperand(resIdx, loweredRet);
-            newResultTypes.push_back(loweredRet.getType());
-            funcOp.removeResultAttr(resIdx,
-                                    secret::SecretDialect::kArgSecretAttrName);
-          } else {
-            newResultTypes.push_back(retVal.getType());
+          if (schemeIt == partition.valueNativeScheme.end()) continue;
+          std::optional<Scheme> reqScheme =
+              getSchemeForType(funcOp.getResultTypes()[resIdx]);
+          if (!reqScheme) {
+            reqScheme = parseSchemeAttr(funcOp.getResultAttrOfType<SchemeAttr>(
+                resIdx, MPCDialect::kSchemeAttrName));
+          }
+          Scheme targetScheme = reqScheme.value_or(schemeIt->second);
+          Value mappedRet = lookupInScope(canon, targetScheme, activeMap);
+          if (!mappedRet) {
+            return returnOp.emitOpError()
+                   << "internal error: missing converted return value #"
+                   << resIdx;
+          }
+          if (mappedRet != retVal) {
+            returnOp.setOperand(resIdx, mappedRet);
+          }
+          if (!isa<MPCTypeInterface>(funcOp.getResultTypes()[resIdx])) {
+            funcOp.setResultAttr(resIdx, MPCDialect::kSchemeAttrName,
+                                 getSchemeAttr(ctx, targetScheme));
           }
         }
-        funcOp.setFunctionType(FunctionType::get(
-            funcOp.getContext(), newInputTypes, newResultTypes));
         continue;
       }
 
       auto assignIt = partition.opAssignments.find(op);
-      if (assignIt != partition.opAssignments.end()) {
-        b.setInsertionPoint(unwrapTarget ? unwrapTarget : op);
-        // Ops directly inside an unwrapped secret.generic are destroyed with
-        // the generic; all other replaced ops must be erased explicitly.
-        bool recordForErase = (unwrapTarget == nullptr);
-        if (failed(lowerTrackedOp(op, assignIt->second, recordForErase))) {
-          return failure();
+      if (assignIt == partition.opAssignments.end()) continue;
+      const OpAssignment& assign = assignIt->second;
+
+      for (auto [m, operand] : llvm::enumerate(op->getOperands())) {
+        if (!assign.operandSchemes[m].has_value()) continue;
+        Value canon = partition.getCanonicalValue(operand);
+        Value mapped =
+            lookupInScope(canon, *assign.operandSchemes[m], activeMap);
+        if (!mapped) {
+          return op->emitOpError()
+                 << "internal error: missing converted operand #" << m;
         }
-      } else if (unwrapTarget) {
-        op->moveBefore(unwrapTarget);
+        if (mapped != operand) {
+          op->setOperand(m, mapped);
+        }
+      }
+
+      if (assign.selectedKernel) {
+        KernelOp kernel = assign.selectedKernel;
+        op->removeAttr(MPCDialect::kKernelCandidatesAttrName);
+        op->removeAttr(MPCDialect::kSchemeAttrName);
+        op->setAttr(MPCDialect::kKernelAttrName,
+                    KernelAttr::get(
+                        ctx, FlatSymbolRefAttr::get(kernel.getSymNameAttr())));
+      } else if (assign.scheme.has_value() && !isAlreadyConcreteMPCOp(op)) {
+        op->removeAttr(MPCDialect::kKernelCandidatesAttrName);
+        op->setAttr(MPCDialect::kSchemeAttrName,
+                    getSchemeAttr(ctx, *assign.scheme));
+      }
+
+      b.setInsertionPointAfter(op);
+      for (auto [r, origRes] : llvm::enumerate(op->getResults())) {
+        if (!assign.resultSchemes[r].has_value()) continue;
+        registerValueAndConversions(origRes, origRes, *assign.resultSchemes[r],
+                                    op->getLoc(), activeMap, activeGeneric);
       }
     }
     return success();
   };
 
-  if (failed(rewriteOps(topLevelOps, /*unwrapTarget=*/nullptr))) {
-    return failure();
-  }
-
-  // 3. Erase replaced operations in reverse order so consumers are removed
-  // before producers.
-  for (Operation* op : llvm::reverse(opsToErase)) {
-    op->erase();
-  }
-
-  return success();
+  return annotateOps(topLevelOps, outerValueMap, /*activeGeneric=*/nullptr);
 }
 
 }  // namespace
@@ -439,7 +497,7 @@ struct MPCPartition : impl::MPCPartitionBase<MPCPartition> {
     for (func::FuncOp funcOp : funcs) {
       const FunctionPartition* part = analysis.getPartition(funcOp);
       if (!part) continue;
-      if (failed(rewriteFunction(funcOp, *part))) {
+      if (failed(annotateFunction(funcOp, *part))) {
         signalPassFailure();
         return;
       }

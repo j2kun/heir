@@ -85,3 +85,26 @@ func.func @if_mixes_secret_and_public(%c: i1, %a: i32 {secret.secret}, %b: i32) 
   }
   return %r : i32
 }
+
+// -----
+
+func.func @unknown_scheme_on_op(%a: i32 {secret.secret}, %b: i32 {secret.secret}) -> i32 {
+  // expected-error@+1 {{unknown mpc.scheme 'bogus'}}
+  %s = arith.addi %a, %b {mpc.scheme = #mpc.scheme<"bogus">} : i32
+  return %s : i32
+}
+
+// -----
+
+func.func @unsupported_scheme_for_cmp(%a: i32 {secret.secret}, %b: i32 {secret.secret}) -> i1 {
+  // expected-error@+1 {{cannot be implemented with built-in scheme 'secret_sharing'}}
+  %c = arith.cmpi ult, %a, %b {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+  return %c : i1
+}
+
+// -----
+
+// expected-error@+1 {{argument #0 has type '!secret_sharing.additive<i32>' (scheme 'secret_sharing'), which conflicts with mpc.scheme 'garbled_circuit'}}
+func.func @conflicting_arg_scheme(%a: !secret_sharing.additive<i32> {mpc.scheme = #mpc.scheme<"garbled_circuit">}) -> !secret_sharing.additive<i32> {
+  return %a : !secret_sharing.additive<i32>
+}

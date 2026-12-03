@@ -40,3 +40,22 @@ func.func @one_way(%x: !additive) -> !wires {
   %0 = mpc.convert %x : !additive to !wires
   return %0 : !wires
 }
+
+// A cleartext scheme conversion to the same scheme is removed.
+// CHECK: func.func @convert_scheme_same(%[[x:.*]]: i32) -> i32
+func.func @convert_scheme_same(%x: i32) -> i32 {
+  // CHECK-NOT: mpc.convert_scheme
+  // CHECK: return %[[x]] : i32
+  %0 = mpc.convert_scheme %x : i32 from #mpc.scheme<"secret_sharing"> to #mpc.scheme<"secret_sharing">
+  return %0 : i32
+}
+
+// A cleartext scheme conversion round trip is removed.
+// CHECK: func.func @convert_scheme_round_trip(%[[x:.*]]: i32) -> i32
+func.func @convert_scheme_round_trip(%x: i32) -> i32 {
+  // CHECK-NOT: mpc.convert_scheme
+  // CHECK: return %[[x]] : i32
+  %0 = mpc.convert_scheme %x : i32 from #mpc.scheme<"secret_sharing"> to #mpc.scheme<"garbled_circuit">
+  %1 = mpc.convert_scheme %0 : i32 from #mpc.scheme<"garbled_circuit"> to #mpc.scheme<"secret_sharing">
+  return %1 : i32
+}

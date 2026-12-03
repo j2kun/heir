@@ -4,6 +4,7 @@
 #include <optional>
 
 #include "lib/Analysis/MPCPartitionAnalysis/MPCPartitionSolver.h"
+#include "lib/Analysis/MPCPartitionAnalysis/MPCSchemes.h"
 #include "lib/Dialect/MPC/IR/MPCOps.h"
 #include "llvm/include/llvm/ADT/ArrayRef.h"             // from @llvm-project
 #include "llvm/include/llvm/ADT/DenseMap.h"             // from @llvm-project
@@ -24,22 +25,6 @@ class raw_ostream;
 namespace mlir {
 namespace heir {
 namespace mpc {
-
-enum class Scheme : int {
-  kSecretSharing = 0,
-  kGarbledCircuit = 1,
-};
-
-constexpr int kNumSchemes = 2;
-
-llvm::StringRef schemeName(Scheme scheme);
-
-// Maps an MPC scheme type (`!secret_sharing.additive<...>` or
-// `!garbled_circuit.wires<...>`) to its Scheme, or nullopt for other types.
-std::optional<Scheme> getSchemeForType(Type type);
-
-// Constructs the MPC representation type for `cleartextType` in `scheme`.
-Type getTypeForScheme(Type cleartextType, Scheme scheme);
 
 // Analytical cost model parameters for the prototype 2PC schemes.
 // Bandwidth is estimated in bits; latency is estimated in microseconds.
@@ -71,9 +56,11 @@ Cost getBuiltinOpCost(Operation* op, Scheme scheme, unsigned bitWidth,
 
 // Selected implementation for one tracked operation.
 struct OpAssignment {
-  // Non-null when this op was pinned to a user-provided `mpc.kernel`.
-  KernelOp pinnedKernel = nullptr;
-  // Selected scheme when `!pinnedKernel`.
+  // Non-null when this op is implemented by an `mpc.kernel` (either pinned via
+  // `mpc.kernel`, chosen from `mpc.kernel_candidates`, or selected from a
+  // module-level `mpc.kernel ... for "..."`).
+  KernelOp selectedKernel = nullptr;
+  // Selected built-in scheme when `!selectedKernel`.
   std::optional<Scheme> scheme;
   // Per-operand required scheme (nullopt for untracked public operands).
   llvm::SmallVector<std::optional<Scheme>> operandSchemes;
@@ -121,7 +108,7 @@ class MPCPartitionAnalysis {
   const FunctionPartition* getPartition(func::FuncOp funcOp) const;
   std::optional<Scheme> getScheme(Value value) const;
   std::optional<Scheme> getScheme(Operation* op) const;
-  KernelOp getPinnedKernel(Operation* op) const;
+  KernelOp getSelectedKernel(Operation* op) const;
   llvm::ArrayRef<Scheme> getConversions(Value value) const;
 
   void printSolution(llvm::raw_ostream& os) const;

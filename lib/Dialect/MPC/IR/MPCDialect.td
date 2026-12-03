@@ -27,14 +27,28 @@ def MPC_Dialect : Dialect {
   }];
 
   let extraClassDeclaration = [{
-    /// Name of the attribute that pins an operation to the `mpc.kernel` that
-    /// must implement it. Its value is a `#mpc.kernel` attribute.
+    /// Name of the attribute that pins (or selects) the `mpc.kernel` that
+    /// implements an operation. Its value is a `#mpc.kernel` attribute.
     constexpr const static ::llvm::StringLiteral
         kKernelAttrName = "mpc.kernel";
+
+    /// Name of the attribute that lists candidate `mpc.kernel` implementations
+    /// for an operation so the partitioning solver may choose among them. Its
+    /// value is a `#mpc.kernel_candidates` attribute.
+    constexpr const static ::llvm::StringLiteral
+        kKernelCandidatesAttrName = "mpc.kernel_candidates";
+
+    /// Name of the attribute that assigns an MPC scheme to an operation,
+    /// function argument, or function result. Its value is a `#mpc.scheme`
+    /// attribute.
+    constexpr const static ::llvm::StringLiteral
+        kSchemeAttrName = "mpc.scheme";
   }];
 
   let cppNamespace = "::mlir::heir::mpc";
   let hasOperationAttrVerify = 1;
+  let hasRegionArgAttrVerify = 1;
+  let hasRegionResultAttrVerify = 1;
   let useDefaultAttributePrinterParser = 1;
 }
 
