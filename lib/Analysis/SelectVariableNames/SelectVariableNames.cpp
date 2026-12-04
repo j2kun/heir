@@ -20,7 +20,7 @@ std::string SelectVariableNames::suggestNameForValue(Value value) {
           mlir::dyn_cast<OpAsmTypeInterface>(value.getType())) {
     std::string asmName;
     opAsmTypeInterface.getAsmName([&](StringRef name) { asmName = name; });
-    return asmName;
+    if (!asmName.empty()) return asmName;
   }
   return defaultPrefix;
 }
