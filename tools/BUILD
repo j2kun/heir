@@ -246,6 +246,7 @@ cc_binary(
     srcs = ["heir-translate.cpp"],
     includes = ["include"],
     deps = [
+        "@heir//lib/Target/ABY:ABYRegistration",
         "@heir//lib/Target/FunctionInfo:FunctionInfoEmitter",
         "@heir//lib/Target/Jaxite:JaxiteEmitter",
         "@heir//lib/Target/JaxiteWord:JaxiteWordEmitter",

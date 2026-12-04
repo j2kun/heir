@@ -801,6 +801,75 @@ TEST(MPCPartitionSolverTest, DebugModelDumpPopulatedWhenRequested) {
   EXPECT_FALSE(modelDump.empty());
 }
 
+TEST(MPCPartitionSolverTest, ActivationCostChargedOnceAcrossMultipleOps) {
+  // Two independent ops: scheme 0 costs (10 BW, 0 lat) per op plus a one-time
+  // activation cost of (100 BW, 0 lat, 0 compute); scheme 1 costs (80 BW, 0
+  // lat) per op with no activation cost.
+  // - For 1 op: scheme 0 = 110 > scheme 1 = 80 -> picks scheme 1.
+  // - For 2 ops: scheme 0 = 100 + 20 = 120 < scheme 1 = 160 -> picks scheme 0,
+  //   charging activation exactly once!
+  auto build = [](int numOps) {
+    PartitionProblem p;
+    p.numSchemes = 2;
+    p.schemeNames = {"s0", "s1"};
+    p.latencyWeight = 0.0;
+    p.bandwidthWeight = 1.0;
+    p.activations = {{"act_s0", {100.0, 0.0, 0.0}}};
+    Cost conv{50.0, 0.0, 0.0};
+    for (int i = 0; i < numOps; ++i) {
+      p.values.push_back(makeValue("in" + std::to_string(i), conv, conv));
+      p.values.push_back(makeValue("out" + std::to_string(i), conv, conv));
+      p.ops.push_back(OpSpec{
+          "op" + std::to_string(i),
+          {2 * i},
+          {2 * i + 1},
+          {
+              {"s0", {kSS}, {kSS}, {10.0, 0.0, 0.0}, /*activationIds=*/{0}},
+              {"s1", {kGC}, {kGC}, {80.0, 0.0, 0.0}, /*activationIds=*/{}},
+          },
+      });
+    }
+    return p;
+  };
+
+  PartitionSolution sol1 = solvePartitionProblem(build(1));
+  ASSERT_TRUE(sol1.feasible);
+  EXPECT_EQ(sol1.opCandidate[0], 1);
+  EXPECT_TRUE(sol1.triggeredActivations.empty());
+  EXPECT_DOUBLE_EQ(sol1.totalBandwidth, 80.0);
+
+  PartitionSolution sol2 = solvePartitionProblem(build(2));
+  ASSERT_TRUE(sol2.feasible);
+  EXPECT_EQ(sol2.opCandidate[0], 0);
+  EXPECT_EQ(sol2.opCandidate[1], 0);
+  ASSERT_EQ(sol2.triggeredActivations.size(), 1u);
+  EXPECT_EQ(sol2.triggeredActivations[0], 0);
+  EXPECT_DOUBLE_EQ(sol2.totalBandwidth, 120.0);
+}
+
+TEST(MPCPartitionSolverTest, AdditiveComputeCombinesWithCriticalPathMakespan) {
+  // Two parallel ops each with (bw=0, latency=10, compute=5):
+  // Critical-path makespan is max(10, 10) = 10, while additive compute is
+  // 5 + 5 = 10, giving totalLatency = 20.
+  PartitionProblem p;
+  p.numSchemes = 1;
+  p.schemeNames = {"s0"};
+  p.latencyWeight = 1.0;
+  p.bandwidthWeight = 0.0;
+  p.values = {ValueSpec{"a"}, ValueSpec{"b"}, ValueSpec{"r0"}, ValueSpec{"r1"}};
+  p.ops = {
+      OpSpec{"op0", {0}, {2}, {{"s0", {0}, {0}, {0.0, 10.0, 5.0}}}},
+      OpSpec{"op1", {1}, {3}, {{"s0", {0}, {0}, {0.0, 10.0, 5.0}}}},
+  };
+
+  PartitionSolution sol = solvePartitionProblem(p);
+  ASSERT_TRUE(sol.feasible);
+  EXPECT_DOUBLE_EQ(sol.totalMakespan, 10.0);
+  EXPECT_DOUBLE_EQ(sol.totalCompute, 10.0);
+  EXPECT_DOUBLE_EQ(sol.totalLatency, 20.0);
+  EXPECT_DOUBLE_EQ(sol.objectiveValue, 20.0);
+}
+
 }  // namespace
 }  // namespace mpc
 }  // namespace heir

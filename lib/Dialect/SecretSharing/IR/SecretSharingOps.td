@@ -12,10 +12,15 @@ class SecretSharing_Op<string mnemonic, list<Trait> traits = []> :
   let cppNamespace = "::mlir::heir::secret_sharing";
 }
 
+def SecretSharing_AdditiveOrTensor : AnyTypeOf<[
+    SecretSharing_Additive,
+    RankedTensorOf<[SecretSharing_Additive]>
+]>;
+
 class SecretSharing_BinaryOp<string mnemonic, list<Trait> traits = []> :
         SecretSharing_Op<mnemonic, traits # [Pure, SameOperandsAndResultType]> {
-  let arguments = (ins SecretSharing_Additive:$lhs, SecretSharing_Additive:$rhs);
-  let results = (outs SecretSharing_Additive:$output);
+  let arguments = (ins SecretSharing_AdditiveOrTensor:$lhs, SecretSharing_AdditiveOrTensor:$rhs);
+  let results = (outs SecretSharing_AdditiveOrTensor:$output);
   let assemblyFormat = "$lhs `,` $rhs attr-dict `:` qualified(type($output))";
 }
 

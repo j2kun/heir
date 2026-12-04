@@ -1,3 +1,4 @@
+#include "lib/Target/ABY/ABYTranslateRegistration.h"
 #include "lib/Target/FunctionInfo/FunctionInfoEmitter.h"
 #include "lib/Target/Jaxite/JaxiteEmitter.h"
 #include "lib/Target/JaxiteWord/JaxiteWordEmitter.h"
@@ -53,6 +54,11 @@ int main(int argc, char** argv) {
   mlir::heir::lattigo::registerToLattigoPreprocessingTranslation();
   mlir::heir::lattigo::registerToLattigoPreprocessedTranslation();
   mlir::heir::lattigo::registerTranslateOptions();
+
+  // ABY
+  mlir::heir::aby::registerTranslateOptions();
+  mlir::heir::aby::registerToABYTranslation();
+  mlir::heir::aby::registerToABYHeaderTranslation();
 
   // SCIFRBool
   mlir::cornami::scifrbool::registerTranslateOptions();

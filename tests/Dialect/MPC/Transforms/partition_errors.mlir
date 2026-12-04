@@ -8,7 +8,7 @@ func.func @unsupported_op(%a: i32 {secret.secret}, %b: i32 {secret.secret}) -> i
 
 // -----
 
-// expected-error@+1 {{secret argument #0 has type 'f32', but MPC partitioning currently supports only signless scalar integer types}}
+// expected-error@+1 {{secret argument #0 has type 'f32', but MPC partitioning currently supports only signless integer scalars and statically shaped ranked tensors thereof}}
 func.func @non_integer_secret(%a: f32 {secret.secret}, %b: f32 {secret.secret}) -> f32 {
   %s = arith.addf %a, %b : f32
   return %s : f32
@@ -16,10 +16,9 @@ func.func @non_integer_secret(%a: f32 {secret.secret}, %b: f32 {secret.secret}) 
 
 // -----
 
-func.func @mixed_public_secret_unpinned(%a: i32 {secret.secret}, %b: i32) -> i32 {
-  // expected-error@+1 {{unpinned op mixes secret and public operands}}
-  %s = arith.addi %a, %b : i32
-  return %s : i32
+// expected-error@+1 {{argument #0 already has MPC type '!secret_sharing.additive<i32>' and cannot also carry 'mpc.party'}}
+func.func @party_on_concrete_mpc_arg(%a: !secret_sharing.additive<i32> {mpc.party = #mpc.party<"server">}) -> !secret_sharing.additive<i32> {
+  return %a : !secret_sharing.additive<i32>
 }
 
 // -----
@@ -76,14 +75,9 @@ func.func @secret_while_condition(%x: i32 {secret.secret}, %y: i32 {secret.secre
 
 // -----
 
-func.func @if_mixes_secret_and_public(%c: i1, %a: i32 {secret.secret}, %b: i32) -> i32 {
-  %r = scf.if %c -> (i32) {
-    scf.yield %a : i32
-  } else {
-    // expected-error@+1 {{mixes secret and public values across a RegionBranchOpInterface boundary}}
-    scf.yield %b : i32
-  }
-  return %r : i32
+// expected-error@+1 {{secret argument #0 has type 'f32', but MPC partitioning currently supports only signless integer scalars and statically shaped ranked tensors thereof}}
+func.func @non_integer_party_arg(%a: f32 {mpc.party = #mpc.party<"server">}) -> f32 {
+  return %a : f32
 }
 
 // -----

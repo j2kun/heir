@@ -41,6 +41,8 @@ def MPCPartition : Pass<"mpc-partition", "mlir::ModuleOp"> {
     "mlir::heir::mpc::MPCDialect",
     "mlir::heir::secret_sharing::SecretSharingDialect",
     "mlir::heir::garbled_circuit::GarbledCircuitDialect",
+    "mlir::linalg::LinalgDialect",
+    "mlir::tensor::TensorDialect",
   ];
 
   let options = [
@@ -62,8 +64,18 @@ def MPCPartition : Pass<"mpc-partition", "mlir::ModuleOp"> {
     Option<"andGateLatency",
            "and-gate-latency",
            "double",
-           /*default=*/"0.05",
-           "Local latency (microseconds) per non-free AND gate in a garbled circuit.">,
+           /*default=*/"0.64",
+           "Additive local compute time (microseconds) per non-free Yao AND gate (ABY-calibrated).">,
+    Option<"arithMulComputeLatency",
+           "arith-mul-compute-latency",
+           "double",
+           /*default=*/"0.20",
+           "Additive OT-extension setup time (microseconds per bit) for arithmetic multiplications.">,
+    Option<"enableActivationCosts",
+           "enable-activation-costs",
+           "bool",
+           /*default=*/"true",
+           "Include one-time fixed protocol/OT-extension activation floors (ABY 128-OT chunking).">,
     Option<"securityParameter",
            "security-parameter",
            "int",
@@ -105,6 +117,8 @@ def MPCImplementKernels : Pass<"mpc-implement-kernels", "mlir::ModuleOp"> {
     "mlir::heir::mpc::MPCDialect",
     "mlir::heir::secret_sharing::SecretSharingDialect",
     "mlir::heir::garbled_circuit::GarbledCircuitDialect",
+    "mlir::linalg::LinalgDialect",
+    "mlir::tensor::TensorDialect",
   ];
 }
 

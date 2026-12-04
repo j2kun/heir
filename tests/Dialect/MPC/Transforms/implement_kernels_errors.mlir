@@ -110,3 +110,25 @@ func.func @for_backedge_scheme_mismatch(
   }
   return %r : i32
 }
+
+// -----
+
+// expected-error@+1 {{secret argument #0 has no 'mpc.scheme' annotation}}
+func.func @party_arg_missing_scheme(%a: i32 {mpc.party = #mpc.party<"server">}) -> i32 {
+  return %a : i32
+}
+
+// -----
+
+func.func @party_result_not_mpc(%a: i32) -> (i32 {mpc.party = #mpc.party<"all">}) {
+  // expected-error@+1 {{return value #0 has non-MPC type 'i32', but function result #0 carries 'mpc.party'}}
+  return %a : i32
+}
+
+// -----
+
+func.func @assign_scheme_unknown(%a: i32) -> i32 {
+  // expected-error@+1 {{unknown mpc.scheme 'bogus'}}
+  %0 = mpc.assign_scheme %a : i32 to #mpc.scheme<"bogus">
+  return %0 : i32
+}

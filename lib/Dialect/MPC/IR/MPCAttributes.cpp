@@ -149,6 +149,14 @@ LogicalResult SchemeAttr::verify(function_ref<InFlightDiagnostic()> emitError,
   return success();
 }
 
+LogicalResult PartyAttr::verify(function_ref<InFlightDiagnostic()> emitError,
+                                StringRef party) {
+  if (party.empty()) {
+    return emitError() << "mpc.party name must not be empty";
+  }
+  return success();
+}
+
 }  // namespace mpc
 }  // namespace heir
 }  // namespace mlir

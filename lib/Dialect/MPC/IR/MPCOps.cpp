@@ -24,20 +24,46 @@ namespace mlir {
 namespace heir {
 namespace mpc {
 
+namespace {
+
+bool isMPCValueType(Type type) {
+  if (isa<MPCTypeInterface>(type)) return true;
+  if (auto tensorType = dyn_cast<RankedTensorType>(type)) {
+    return isa<MPCTypeInterface>(tensorType.getElementType());
+  }
+  return false;
+}
+
+Type getMPCCleartextType(Type type) {
+  if (auto mpcType = dyn_cast<MPCTypeInterface>(type)) {
+    return mpcType.getCleartextType();
+  }
+  if (auto tensorType = dyn_cast<RankedTensorType>(type)) {
+    if (auto elemMPC =
+            dyn_cast<MPCTypeInterface>(tensorType.getElementType())) {
+      return RankedTensorType::get(tensorType.getShape(),
+                                   elemMPC.getCleartextType(),
+                                   tensorType.getEncoding());
+    }
+  }
+  return Type();
+}
+
+}  // namespace
+
 //===----------------------------------------------------------------------===//
 // ConvertOp
 //===----------------------------------------------------------------------===//
 
 LogicalResult ConvertOp::verify() {
-  auto inputType = cast<MPCTypeInterface>(getInput().getType());
-  auto outputType = cast<MPCTypeInterface>(getOutput().getType());
-  if (inputType.getCleartextType() != outputType.getCleartextType()) {
+  Type inputClear = getMPCCleartextType(getInput().getType());
+  Type outputClear = getMPCCleartextType(getOutput().getType());
+  if (!inputClear || !outputClear || inputClear != outputClear) {
     return emitOpError()
            << "requires input and output to represent the same cleartext "
               "type, but "
-           << getInput().getType() << " represents "
-           << inputType.getCleartextType() << " and " << getOutput().getType()
-           << " represents " << outputType.getCleartextType();
+           << getInput().getType() << " represents " << inputClear << " and "
+           << getOutput().getType() << " represents " << outputClear;
   }
   return success();
 }
@@ -60,7 +86,7 @@ OpFoldResult ConvertOp::fold(FoldAdaptor adaptor) {
 //===----------------------------------------------------------------------===//
 
 LogicalResult ConvertSchemeOp::verify() {
-  if (isa<MPCTypeInterface>(getInput().getType())) {
+  if (isMPCValueType(getInput().getType())) {
     return emitOpError() << "operates on non-MPC types, but got "
                          << getInput().getType()
                          << " (use 'mpc.convert' for concrete MPC types)";
@@ -80,6 +106,62 @@ OpFoldResult ConvertSchemeOp::fold(FoldAdaptor adaptor) {
   }
 
   return {};
+}
+
+//===----------------------------------------------------------------------===//
+// AssignSchemeOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult AssignSchemeOp::verify() {
+  if (isMPCValueType(getInput().getType())) {
+    return emitOpError() << "operates on non-MPC types, but got "
+                         << getInput().getType();
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// InputOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult InputOp::verify() {
+  if (getParty().getParty() == "all") {
+    return emitOpError()
+           << "party must name a single owning party, not '\"all\"' "
+              "(use 'mpc.from_public' for public values)";
+  }
+  Type outputClear = getMPCCleartextType(getOutput().getType());
+  if (!outputClear || outputClear != getInput().getType()) {
+    return emitOpError() << "requires output cleartext type " << outputClear
+                         << " to match input type " << getInput().getType();
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// FromPublicOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult FromPublicOp::verify() {
+  Type outputClear = getMPCCleartextType(getOutput().getType());
+  if (!outputClear || outputClear != getInput().getType()) {
+    return emitOpError() << "requires output cleartext type " << outputClear
+                         << " to match input type " << getInput().getType();
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// RevealOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult RevealOp::verify() {
+  Type inputClear = getMPCCleartextType(getInput().getType());
+  if (!inputClear || inputClear != getOutput().getType()) {
+    return emitOpError() << "requires output type " << getOutput().getType()
+                         << " to match input cleartext type " << inputClear;
+  }
+  return success();
 }
 
 //===----------------------------------------------------------------------===//

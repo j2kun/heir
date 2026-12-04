@@ -17,13 +17,19 @@ class MPC_Op<string mnemonic, list<Trait> traits = []> :
   let cppNamespace = "::mlir::heir::mpc";
 }
 
+def MPC_ValueType : AnyTypeOf<[
+    MPCTypeInterface,
+    RankedTensorOf<[MPCTypeInterface]>
+]>;
+
 def MPC_ConvertOp : MPC_Op<"convert", [Pure]> {
-  let summary = "Change the MPC scheme in which a secret value is represented";
+  let summary = "Change the MPC scheme in which a secret value (or tensor) is represented";
   let description = [{
-    `mpc.convert` takes a secret value in one MPC scheme's representation and
-    produces the same secret value in another scheme's representation. The
-    input and output types must both implement `MPCTypeInterface` and must
-    have the same cleartext type.
+    `mpc.convert` takes a secret value (or ranked tensor of secret values) in
+    one MPC scheme's representation and produces the same secret value in
+    another scheme's representation. The input and output element types must
+    both implement `MPCTypeInterface` and have the same cleartext type (and
+    matching tensor shape, if ranked tensors).
 
     The op does not say which protocol performs the conversion. That is
     determined by the pair of types when the op is lowered.
@@ -38,8 +44,8 @@ def MPC_ConvertOp : MPC_Op<"convert", [Pure]> {
     ```
   }];
 
-  let arguments = (ins MPCTypeInterface:$input);
-  let results = (outs MPCTypeInterface:$output);
+  let arguments = (ins MPC_ValueType:$input);
+  let results = (outs MPC_ValueType:$output);
   let assemblyFormat = [{
     $input attr-dict `:` qualified(type($input)) `to` qualified(type($output))
   }];
@@ -83,6 +89,112 @@ def MPC_ConvertSchemeOp : MPC_Op<"convert_scheme", [Pure, SameOperandsAndResultT
     $input `:` type($output) `from` qualified($from) `to` qualified($to) attr-dict
   }];
   let hasFolder = 1;
+  let hasVerifier = 1;
+}
+
+def MPC_AssignSchemeOp : MPC_Op<"assign_scheme", [Pure, SameOperandsAndResultType]> {
+  let summary = "Promote a public cleartext value into an MPC scheme before lowering";
+  let description = [{
+    `mpc.assign_scheme` marks a public (cleartext) value as promoted into a
+    particular MPC scheme while the program is still in cleartext form, before
+    `--mpc-implement-kernels` materializes concrete scheme types and ops.
+
+    It is inserted by `--mpc-partition` (or written by hand) wherever a public
+    value or constant is combined with a secret value or forwarded into a
+    secret `RegionBranchOpInterface` boundary (such as a loop accumulator
+    initialized to `0`). When lowered by `--mpc-implement-kernels`,
+    `mpc.assign_scheme` becomes `mpc.from_public`.
+
+    Example:
+
+    ```mlir
+    %c_ss = mpc.assign_scheme %c0 : i32 to #mpc.scheme<"secret_sharing">
+    ```
+  }];
+
+  let arguments = (ins
+    AnyType:$input,
+    MPC_SchemeAttr:$scheme
+  );
+  let results = (outs AnyType:$output);
+  let assemblyFormat = [{
+    $input `:` type($output) `to` qualified($scheme) attr-dict
+  }];
+  let hasVerifier = 1;
+}
+
+def MPC_InputOp : MPC_Op<"input", [Pure]> {
+  let summary = "Secret-share or garble a private input supplied by one party";
+  let description = [{
+    `mpc.input` takes a cleartext value held by the named party and produces
+    its representation in a concrete MPC scheme (`MPCTypeInterface`). The
+    output's cleartext type must equal the input type, and the party must not
+    be `"all"`.
+
+    Example:
+
+    ```mlir
+    %s = mpc.input %x : i32 -> !secret_sharing.additive<i32> from #mpc.party<"server">
+    ```
+  }];
+
+  let arguments = (ins
+    AnyType:$input,
+    MPC_PartyAttr:$party
+  );
+  let results = (outs MPC_ValueType:$output);
+  let assemblyFormat = [{
+    $input `:` type($input) `->` qualified(type($output)) `from` qualified($party) attr-dict
+  }];
+  let hasVerifier = 1;
+}
+
+def MPC_FromPublicOp : MPC_Op<"from_public", [Pure]> {
+  let summary = "Promote a public cleartext value (or tensor) into a concrete MPC scheme";
+  let description = [{
+    `mpc.from_public` converts a public cleartext value (known to all parties,
+    such as a compile-time constant or public function parameter) into its
+    representation in a concrete MPC scheme (`MPCTypeInterface` or a ranked
+    tensor thereof). The output's cleartext type must equal the input type.
+
+    Example:
+
+    ```mlir
+    %c = mpc.from_public %c0 : i32 -> !secret_sharing.additive<i32>
+    ```
+  }];
+
+  let arguments = (ins AnyType:$input);
+  let results = (outs MPC_ValueType:$output);
+  let assemblyFormat = [{
+    $input `:` type($input) `->` qualified(type($output)) attr-dict
+  }];
+  let hasVerifier = 1;
+}
+
+def MPC_RevealOp : MPC_Op<"reveal", [Pure]> {
+  let summary = "Reconstruct a secret MPC value (or tensor) to a party (or all parties)";
+  let description = [{
+    `mpc.reveal` opens a secret value represented in a concrete MPC scheme
+    (`MPCTypeInterface` or a ranked tensor thereof) to the named party (or
+    `#mpc.party<"all">`), producing its cleartext value. The output type must
+    equal the input's cleartext type.
+
+    Example:
+
+    ```mlir
+    %out = mpc.reveal %label : !garbled_circuit.wires<i32> -> i32 to #mpc.party<"all">
+    ```
+  }];
+
+  let arguments = (ins
+    MPC_ValueType:$input,
+    MPC_PartyAttr:$party
+  );
+  let results = (outs AnyType:$output);
+  let assemblyFormat = [{
+    $input `:` qualified(type($input)) `->` type($output) `to` qualified($party) attr-dict
+  }];
   let hasVerifier = 1;
 }
 

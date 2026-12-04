@@ -89,6 +89,15 @@ LogicalResult MPCDialect::verifyOperationAttribute(Operation* op,
     }
     return success();
   }
+  if (name == kPartyAttrName) {
+    if (!isa<PartyAttr>(attribute.getValue())) {
+      return op->emitOpError()
+             << "expects the '" << kPartyAttrName
+             << "' attribute to be of the form #mpc.party<\"...\">, but found "
+             << attribute.getValue();
+    }
+    return success();
+  }
   return success();
 }
 
@@ -104,6 +113,23 @@ LogicalResult MPCDialect::verifyRegionArgAttribute(Operation* op,
              << "' argument attribute to be of the form #mpc.scheme<\"...\">, "
                 "but found "
              << attribute.getValue();
+    }
+    return success();
+  }
+  if (name == kPartyAttrName) {
+    auto partyAttr = dyn_cast<PartyAttr>(attribute.getValue());
+    if (!partyAttr) {
+      return op->emitOpError()
+             << "expects the '" << kPartyAttrName
+             << "' argument attribute to be of the form #mpc.party<\"...\">, "
+                "but found "
+             << attribute.getValue();
+    }
+    if (partyAttr.getParty() == "all") {
+      return op->emitOpError()
+             << "does not allow '" << kPartyAttrName
+             << "' = #mpc.party<\"all\"> on an input argument (omit the "
+                "attribute for public inputs)";
     }
     return success();
   }
@@ -123,6 +149,16 @@ LogicalResult MPCDialect::verifyRegionResultAttribute(
       return op->emitOpError()
              << "expects the '" << kSchemeAttrName
              << "' result attribute to be of the form #mpc.scheme<\"...\">, "
+                "but found "
+             << attribute.getValue();
+    }
+    return success();
+  }
+  if (name == kPartyAttrName) {
+    if (!isa<PartyAttr>(attribute.getValue())) {
+      return op->emitOpError()
+             << "expects the '" << kPartyAttrName
+             << "' result attribute to be of the form #mpc.party<\"...\">, "
                 "but found "
              << attribute.getValue();
     }

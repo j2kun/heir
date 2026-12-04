@@ -43,6 +43,11 @@ def MPC_Dialect : Dialect {
     /// attribute.
     constexpr const static ::llvm::StringLiteral
         kSchemeAttrName = "mpc.scheme";
+
+    /// Name of the attribute that names the owning or receiving party on a
+    /// function argument or result. Its value is a `#mpc.party` attribute.
+    constexpr const static ::llvm::StringLiteral
+        kPartyAttrName = "mpc.party";
   }];
 
   let cppNamespace = "::mlir::heir::mpc";

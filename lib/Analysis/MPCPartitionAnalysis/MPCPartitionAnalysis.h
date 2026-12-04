@@ -26,18 +26,42 @@ namespace mlir {
 namespace heir {
 namespace mpc {
 
-// Analytical cost model parameters for the prototype 2PC schemes.
-// Bandwidth is estimated in bits; latency is estimated in microseconds.
+// Cost model parameters calibrated against upstream ABY (128-bit security,
+// OT-based arithmetic multiplication triples, half-gate Yao garbled circuits).
+// Bandwidth is measured in bits; latency and compute are in microseconds.
 struct CostModelOptions {
-  // Weight alpha on critical-path latency L in (alpha * L + beta * B).
+  // Weight alpha on total time (makespan + compute + activation setup, in us)
+  // in the objective (alpha * T + beta * B).
   double latencyWeight = 1.0;
-  // Weight beta on total bandwidth B in (alpha * L + beta * B). Default 0.01
-  // corresponds roughly to 100 Mbps (0.01 us/bit).
+  // Weight beta on total bandwidth B (bits) in (alpha * T + beta * B),
+  // corresponding to 1 / link_bandwidth_bits_per_us. Default 0.01 models a
+  // 100 Mbps LAN (0.01 us/bit); use 0.001 for 1 Gbps LAN or 0.0001 for
+  // localhost loopback.
   double bandwidthWeight = 0.01;
-  // Latency (us) of one interactive communication round.
+  // Critical-path latency (us) of one interactive online communication round
+  // (e.g., 500 us for a 0.5 ms LAN RTT, ~80 us for localhost TCP, 20000 us for
+  // a 20 ms WAN RTT).
   double roundLatency = 500.0;
-  // Local latency (us) per non-free AND gate in a garbled circuit.
-  double andGateLatency = 0.05;
+  // Additive local CPU time (us) per non-free Yao AND gate (garbling +
+  // evaluation). Calibrated from ABY microbenchmarks (~0.41 us setup +
+  // ~0.23 us online = 0.64 us/AND).
+  double andGateLatency = 0.64;
+  // Additive OT-extension setup CPU time (us) per bit of an arithmetic
+  // multiplication triple (~0.20 * N us per N-bit secret*secret mul).
+  double arithMulComputeLatency = 0.20;
+  // Additive CPU compute time (us) per bit for A->Y and Y->A conversions.
+  double a2yComputeLatency = 0.90;
+  double y2aComputeLatency = 0.30;
+  // Whether to include one-time fixed protocol/OT-extension activation floors
+  // (modeling ABY's 128-OT IKNP batching floor and per-sharing setup time).
+  bool enableActivationCosts = true;
+  double arithActivationBandwidth = 24576.0;
+  double arithActivationLatency = 550.0;
+  double yaoActivationBandwidth = 28672.0;
+  double yaoActivationLatency = 600.0;
+  double a2yActivationLatency = 180.0;
+  double y2aActivationBandwidth = 24576.0;
+  double y2aActivationLatency = 450.0;
   // Computational security parameter lambda (bits).
   int securityParameter = 128;
   // Assumed trip count for loops without a statically known trip count, used
@@ -51,8 +75,11 @@ Cost getConversionCost(Scheme from, Scheme to, unsigned bitWidth,
                        const CostModelOptions& options);
 
 // Analytical estimate of running `op` in `scheme` on `bitWidth`-bit integers.
+// When `hasPublicOperand` is true, secret-sharing multiplication by a public
+// value is modeled as local (zero bandwidth and zero rounds).
 Cost getBuiltinOpCost(Operation* op, Scheme scheme, unsigned bitWidth,
-                      const CostModelOptions& options);
+                      const CostModelOptions& options,
+                      bool hasPublicOperand = false);
 
 // Selected implementation for one tracked operation.
 struct OpAssignment {
@@ -62,10 +89,14 @@ struct OpAssignment {
   KernelOp selectedKernel = nullptr;
   // Selected built-in scheme when `!selectedKernel`.
   std::optional<Scheme> scheme;
-  // Per-operand required scheme (nullopt for untracked public operands).
+  // Per-operand required scheme (nullopt for untracked public operands that do
+  // not require promotion, such as indices or unused DPS init tensors).
   llvm::SmallVector<std::optional<Scheme>> operandSchemes;
   // Per-result produced scheme (nullopt for untracked public results).
   llvm::SmallVector<std::optional<Scheme>> resultSchemes;
+  // Implicitly captured secret values used inside a region-bearing op (such as
+  // `linalg.generic` or `tensor.pad`), mapped to their required scheme.
+  llvm::DenseMap<Value, Scheme> capturedValueSchemes;
 };
 
 // Partitioning solution for one `func.func`.
@@ -83,6 +114,8 @@ struct FunctionPartition {
   llvm::DenseMap<Operation*, OpAssignment> opAssignments;
 
   double totalBandwidth = 0.0;
+  double totalMakespan = 0.0;
+  double totalCompute = 0.0;
   double totalLatency = 0.0;
   double objectiveValue = 0.0;
 

@@ -13,10 +13,15 @@ class GarbledCircuit_Op<string mnemonic, list<Trait> traits = []> :
   let cppNamespace = "::mlir::heir::garbled_circuit";
 }
 
+def GarbledCircuit_WiresOrTensor : AnyTypeOf<[
+    GarbledCircuit_Wires,
+    RankedTensorOf<[GarbledCircuit_Wires]>
+]>;
+
 class GarbledCircuit_BinaryOp<string mnemonic, list<Trait> traits = []> :
         GarbledCircuit_Op<mnemonic, traits # [Pure, SameOperandsAndResultType]> {
-  let arguments = (ins GarbledCircuit_Wires:$lhs, GarbledCircuit_Wires:$rhs);
-  let results = (outs GarbledCircuit_Wires:$output);
+  let arguments = (ins GarbledCircuit_WiresOrTensor:$lhs, GarbledCircuit_WiresOrTensor:$rhs);
+  let results = (outs GarbledCircuit_WiresOrTensor:$output);
   let assemblyFormat = "$lhs `,` $rhs attr-dict `:` qualified(type($output))";
 }
 
@@ -69,10 +74,10 @@ def GarbledCircuit_CmpOp : GarbledCircuit_Op<"cmp", [
 
   let arguments = (ins
     Arith_CmpIPredicateAttr:$predicate,
-    GarbledCircuit_Wires:$lhs,
-    GarbledCircuit_Wires:$rhs
+    GarbledCircuit_WiresOrTensor:$lhs,
+    GarbledCircuit_WiresOrTensor:$rhs
   );
-  let results = (outs GarbledCircuit_Wires:$output);
+  let results = (outs GarbledCircuit_WiresOrTensor:$output);
   let assemblyFormat = [{
     $predicate `,` $lhs `,` $rhs attr-dict `:` qualified(type($lhs))
   }];
@@ -81,10 +86,10 @@ def GarbledCircuit_CmpOp : GarbledCircuit_Op<"cmp", [
 def GarbledCircuit_SelectOp : GarbledCircuit_Op<"select", [
     Pure,
     AllTypesMatch<["trueValue", "falseValue", "output"]>,
-    GarbledCircuit_BitTypeOf<"condition is a single garbled bit", "output",
+    GarbledCircuit_BitTypeOf<"condition is a single garbled bit (or matching tensor of garbled bits)", "output",
                              "condition">
 ]> {
-  let summary = "Choose between two garbled integers";
+  let summary = "Choose between two garbled integers (or tensors thereof)";
   let description = [{
     Returns `trueValue` if the garbled bit `condition` is 1 and `falseValue`
     otherwise, with a multiplexer circuit.
@@ -97,14 +102,44 @@ def GarbledCircuit_SelectOp : GarbledCircuit_Op<"select", [
   }];
 
   let arguments = (ins
-    GarbledCircuit_Wires:$condition,
-    GarbledCircuit_Wires:$trueValue,
-    GarbledCircuit_Wires:$falseValue
+    GarbledCircuit_WiresOrTensor:$condition,
+    GarbledCircuit_WiresOrTensor:$trueValue,
+    GarbledCircuit_WiresOrTensor:$falseValue
   );
-  let results = (outs GarbledCircuit_Wires:$output);
+  let results = (outs GarbledCircuit_WiresOrTensor:$output);
   let assemblyFormat = [{
     $condition `,` $trueValue `,` $falseValue attr-dict `:` qualified(type($output))
   }];
+}
+
+def GarbledCircuit_ShrSIOp : GarbledCircuit_Op<"shrsi", [
+    Pure,
+    AllTypesMatch<["input", "output"]>
+]> {
+  let summary = "Arithmetic right-shift of a garbled integer (or tensor) by a constant";
+  let description = [{
+    Performs a signed (arithmetic) right shift of a garbled N-bit integer (or
+    ranked tensor of garbled integers) by a compile-time constant `shift`
+    (`0 <= shift < N`). In a garbled circuit, shifting by a public constant is
+    pure wire re-indexing and sign-wire duplication (zero non-free AND gates),
+    making it ideal for exact fixed-point truncation and power-of-two division.
+
+    Example:
+
+    ```mlir
+    %trunc = garbled_circuit.shrsi %x, 12 : !garbled_circuit.wires<i32>
+    ```
+  }];
+
+  let arguments = (ins
+    GarbledCircuit_WiresOrTensor:$input,
+    I64Attr:$shift
+  );
+  let results = (outs GarbledCircuit_WiresOrTensor:$output);
+  let assemblyFormat = [{
+    $input `,` $shift attr-dict `:` qualified(type($output))
+  }];
+  let hasVerifier = 1;
 }
 
 #endif  // LIB_DIALECT_GARBLEDCIRCUIT_IR_GARBLEDCIRCUITOPS_TD_

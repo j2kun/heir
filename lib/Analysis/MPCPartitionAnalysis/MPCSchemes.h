@@ -33,15 +33,23 @@ SchemeAttr getSchemeAttr(MLIRContext* ctx, Scheme scheme);
 // null or unknown.
 std::optional<Scheme> parseSchemeAttr(SchemeAttr attr);
 
-// Maps an MPC scheme type (`!secret_sharing.additive<...>` or
-// `!garbled_circuit.wires<...>`) to its Scheme, or nullopt for other types.
+// Returns true if `type` is an MPC type (`MPCTypeInterface`) or a
+// `RankedTensorType` whose element type implements `MPCTypeInterface`.
+bool isMPCType(Type type);
+
+// Maps an MPC scheme type (`!secret_sharing.additive<...>`,
+// `!garbled_circuit.wires<...>`, or a `RankedTensorType` thereof) to its
+// Scheme, or nullopt for other types.
 std::optional<Scheme> getSchemeForType(Type type);
 
 // Constructs the MPC representation type for `cleartextType` in `scheme`.
+// If `cleartextType` is a `RankedTensorType`, returns a `RankedTensorType` with
+// the same shape and the MPC-wrapped element type.
 Type getTypeForScheme(Type cleartextType, Scheme scheme);
 
-// Unwraps `!secret.secret<T>` or `MPCTypeInterface` to the underlying
-// cleartext type `T` (returning `type` unchanged otherwise).
+// Unwraps `!secret.secret<T>`, `MPCTypeInterface`, or a `RankedTensorType` of
+// `MPCTypeInterface` to the underlying cleartext type `T` (returning `type`
+// unchanged otherwise).
 Type unwrapCleartextType(Type type);
 
 }  // namespace mpc

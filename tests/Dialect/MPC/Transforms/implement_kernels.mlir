@@ -132,3 +132,18 @@ func.func @plaintext(%a: i32, %b: i32) -> i32 {
   %s = arith.addi %a, %b : i32
   return %s : i32
 }
+
+// Standalone lowering of `mpc.party` boundaries and `mpc.assign_scheme`.
+// CHECK: func.func @party_and_assign_scheme(%[[a:.*]]: i32, %[[pub:.*]]: i32) -> i32
+// CHECK-NEXT: %[[in:.*]] = mpc.input %[[a]] : i32 -> !additive_i32 from #mpc.party<"server">
+// CHECK-NEXT: %[[p:.*]] = mpc.from_public %[[pub]] : i32 -> !additive_i32
+// CHECK-NEXT: %[[m:.*]] = secret_sharing.mul %[[in]], %[[p]] : !additive_i32
+// CHECK-NEXT: %[[out:.*]] = mpc.reveal %[[m]] : !additive_i32 -> i32 to #mpc.party<"client">
+// CHECK-NEXT: return %[[out]] : i32
+func.func @party_and_assign_scheme(
+    %a: i32 {mpc.party = #mpc.party<"server">, mpc.scheme = #mpc.scheme<"secret_sharing">},
+    %pub: i32) -> (i32 {mpc.party = #mpc.party<"client">, mpc.scheme = #mpc.scheme<"secret_sharing">}) {
+  %p = mpc.assign_scheme %pub : i32 to #mpc.scheme<"secret_sharing">
+  %m = arith.muli %a, %p {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+  return %m : i32
+}

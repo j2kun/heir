@@ -217,3 +217,57 @@ func.func @for_pinned_inside_generic(
   } -> !secret.secret<i32>
   return %0 : !secret.secret<i32>
 }
+
+// `scf.for` accumulator initialized to a public constant `0`: lifts `0` once
+// before the loop via `mpc.assign_scheme` -> `mpc.from_public` with zero
+// conversions inside the loop.
+// ANNOT: func.func @for_public_zero_init(%[[x:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret}, %[[y:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret}) -> (i32 {mpc.scheme = #mpc.scheme<"secret_sharing">})
+// ANNOT: %[[z:.*]] = arith.constant 0 : i32
+// ANNOT-NEXT: %[[zs:.*]] = mpc.assign_scheme %[[z]] : i32 to #mpc.scheme<"secret_sharing">
+// ANNOT: %[[r:.*]] = scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} iter_args(%[[acc:.*]] = %[[zs]]) -> (i32) {
+// ANNOT-NOT: mpc.assign_scheme
+// ANNOT-NEXT: %[[p:.*]] = arith.muli %[[x]], %[[y]] {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+// ANNOT-NEXT: %[[s:.*]] = arith.addi %[[acc]], %[[p]] {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+// ANNOT-NEXT: scf.yield %[[s]] : i32
+// ANNOT-NEXT: }
+// CHECK: func.func @for_public_zero_init(%[[x:.*]]: !additive_i32, %[[y:.*]]: !additive_i32) -> !additive_i32
+// CHECK: %[[z:.*]] = arith.constant 0 : i32
+// CHECK-NEXT: %[[zs:.*]] = mpc.from_public %[[z]] : i32 -> !additive_i32
+// CHECK: %[[r:.*]] = scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} iter_args(%[[acc:.*]] = %[[zs]]) -> (!additive_i32) {
+// CHECK-NOT: mpc.from_public
+// CHECK-NEXT: %[[p:.*]] = secret_sharing.mul %[[x]], %[[y]] : !additive_i32
+// CHECK-NEXT: %[[s:.*]] = secret_sharing.add %[[acc]], %[[p]] : !additive_i32
+// CHECK-NEXT: scf.yield %[[s]] : !additive_i32
+// CHECK-NEXT: }
+// CHECK-NEXT: return %[[r]] : !additive_i32
+func.func @for_public_zero_init(%x: i32 {secret.secret}, %y: i32 {secret.secret}) -> i32 {
+  %c0 = arith.constant 0 : index
+  %c4 = arith.constant 4 : index
+  %c1 = arith.constant 1 : index
+  %zero = arith.constant 0 : i32
+  %r = scf.for %i = %c0 to %c4 step %c1 iter_args(%acc = %zero) -> (i32) {
+    %p = arith.muli %x, %y : i32
+    %s = arith.addi %acc, %p : i32
+    scf.yield %s : i32
+  }
+  return %r : i32
+}
+
+// `scf.if` yielding a secret in one branch and a public constant in the other
+// lifts the public constant into the chosen scheme.
+// CHECK: func.func @if_secret_and_public(%[[c:.*]]: i1, %[[a:.*]]: !additive_i32, %[[b:.*]]: i32) -> !additive_i32
+// CHECK-NEXT: %[[bs:.*]] = mpc.from_public %[[b]] : i32 -> !additive_i32
+// CHECK-NEXT: %[[r:.*]] = scf.if %[[c]] -> (!additive_i32) {
+// CHECK-NEXT: scf.yield %[[a]] : !additive_i32
+// CHECK-NEXT: } else {
+// CHECK-NEXT: scf.yield %[[bs]] : !additive_i32
+// CHECK-NEXT: }
+// CHECK-NEXT: return %[[r]] : !additive_i32
+func.func @if_secret_and_public(%c: i1, %a: i32 {secret.secret}, %b: i32) -> i32 {
+  %r = scf.if %c -> (i32) {
+    scf.yield %a : i32
+  } else {
+    scf.yield %b : i32
+  }
+  return %r : i32
+}

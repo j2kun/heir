@@ -51,7 +51,27 @@ LogicalResult WiresType::verify(
 
 Type getGarbledBitType(Type type) {
   MLIRContext* context = type.getContext();
-  return WiresType::get(context, IntegerType::get(context, 1));
+  Type bitType = WiresType::get(context, IntegerType::get(context, 1));
+  if (auto tensorType = dyn_cast<RankedTensorType>(type)) {
+    return RankedTensorType::get(tensorType.getShape(), bitType,
+                                 tensorType.getEncoding());
+  }
+  return bitType;
+}
+
+LogicalResult ShrSIOp::verify() {
+  Type elemTy = getInput().getType();
+  if (auto tensorTy = dyn_cast<RankedTensorType>(elemTy)) {
+    elemTy = tensorTy.getElementType();
+  }
+  auto wiresTy = cast<WiresType>(elemTy);
+  auto intTy = cast<IntegerType>(wiresTy.getCleartextType());
+  int64_t shift = getShift();
+  if (shift < 0 || shift >= static_cast<int64_t>(intTy.getWidth())) {
+    return emitOpError() << "shift amount " << shift
+                         << " must satisfy 0 <= shift < " << intTy.getWidth();
+  }
+  return success();
 }
 
 }  // namespace garbled_circuit

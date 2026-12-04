@@ -15,3 +15,15 @@ func.func @test_ops(%x: !additive, %y: !additive) -> !additive {
   // CHECK: return %[[product]] : !additive_i32
   return %product : !additive
 }
+
+// CHECK: func.func @test_tensor_ops(%[[x:.*]]: tensor<2x4x!additive_i32>, %[[y:.*]]: tensor<2x4x!additive_i32>) -> tensor<2x4x!additive_i32>
+func.func @test_tensor_ops(%x: tensor<2x4x!additive>, %y: tensor<2x4x!additive>) -> tensor<2x4x!additive> {
+  // CHECK: %[[sum:.*]] = secret_sharing.add %[[x]], %[[y]] : tensor<2x4x!additive_i32>
+  %sum = secret_sharing.add %x, %y : tensor<2x4x!additive>
+  // CHECK: %[[diff:.*]] = secret_sharing.sub %[[sum]], %[[y]] : tensor<2x4x!additive_i32>
+  %diff = secret_sharing.sub %sum, %y : tensor<2x4x!additive>
+  // CHECK: %[[prod:.*]] = secret_sharing.mul %[[diff]], %[[x]] : tensor<2x4x!additive_i32>
+  %prod = secret_sharing.mul %diff, %x : tensor<2x4x!additive>
+  // CHECK: return %[[prod]] : tensor<2x4x!additive_i32>
+  return %prod : tensor<2x4x!additive>
+}

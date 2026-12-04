@@ -10,6 +10,7 @@
 #include "llvm/include/llvm/ADT/StringRef.h"          // from @llvm-project
 #include "llvm/include/llvm/Support/Casting.h"        // from @llvm-project
 #include "llvm/include/llvm/Support/ErrorHandling.h"  // from @llvm-project
+#include "mlir/include/mlir/IR/BuiltinTypes.h"        // from @llvm-project
 #include "mlir/include/mlir/IR/MLIRContext.h"         // from @llvm-project
 #include "mlir/include/mlir/IR/Types.h"               // from @llvm-project
 
@@ -42,13 +43,31 @@ std::optional<Scheme> parseSchemeAttr(SchemeAttr attr) {
   return parseSchemeName(attr.getScheme());
 }
 
+bool isMPCType(Type type) {
+  if (isa<MPCTypeInterface>(type)) return true;
+  if (auto tensorTy = dyn_cast<RankedTensorType>(type)) {
+    return isa<MPCTypeInterface>(tensorTy.getElementType());
+  }
+  return false;
+}
+
 std::optional<Scheme> getSchemeForType(Type type) {
-  if (isa<secret_sharing::AdditiveType>(type)) return Scheme::kSecretSharing;
-  if (isa<garbled_circuit::WiresType>(type)) return Scheme::kGarbledCircuit;
+  Type elemTy = type;
+  if (auto tensorTy = dyn_cast<RankedTensorType>(type)) {
+    elemTy = tensorTy.getElementType();
+  }
+  if (isa<secret_sharing::AdditiveType>(elemTy)) return Scheme::kSecretSharing;
+  if (isa<garbled_circuit::WiresType>(elemTy)) return Scheme::kGarbledCircuit;
   return std::nullopt;
 }
 
 Type getTypeForScheme(Type cleartextType, Scheme scheme) {
+  if (auto tensorTy = dyn_cast<RankedTensorType>(cleartextType)) {
+    return RankedTensorType::get(
+        tensorTy.getShape(),
+        getTypeForScheme(tensorTy.getElementType(), scheme),
+        tensorTy.getEncoding());
+  }
   MLIRContext* ctx = cleartextType.getContext();
   switch (scheme) {
     case Scheme::kSecretSharing:
@@ -65,6 +84,13 @@ Type unwrapCleartextType(Type type) {
   }
   if (auto mpcTy = dyn_cast<MPCTypeInterface>(type)) {
     return mpcTy.getCleartextType();
+  }
+  if (auto tensorTy = dyn_cast<RankedTensorType>(type)) {
+    if (auto elemMPC = dyn_cast<MPCTypeInterface>(tensorTy.getElementType())) {
+      return RankedTensorType::get(tensorTy.getShape(),
+                                   elemMPC.getCleartextType(),
+                                   tensorTy.getEncoding());
+    }
   }
   return type;
 }

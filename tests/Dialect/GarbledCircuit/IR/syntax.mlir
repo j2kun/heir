@@ -41,3 +41,29 @@ func.func @test_select(%x: !wires, %y: !wires) -> !wires {
   // CHECK: return %[[min]] : !wires_i32
   return %min : !wires
 }
+
+// CHECK: func.func @test_shrsi(%[[x:.*]]: !wires_i32) -> !wires_i32
+func.func @test_shrsi(%x: !wires) -> !wires {
+  // CHECK: %[[s:.*]] = garbled_circuit.shrsi %[[x]], 8 : !wires_i32
+  %s = garbled_circuit.shrsi %x, 8 : !wires
+  // CHECK: return %[[s]] : !wires_i32
+  return %s : !wires
+}
+
+// CHECK: func.func @test_tensor_ops(%[[x:.*]]: tensor<2x4x!wires_i32>, %[[y:.*]]: tensor<2x4x!wires_i32>) -> tensor<2x4x!wires_i32>
+func.func @test_tensor_ops(%x: tensor<2x4x!wires>, %y: tensor<2x4x!wires>) -> tensor<2x4x!wires> {
+  // CHECK: %[[sum:.*]] = garbled_circuit.add %[[x]], %[[y]] : tensor<2x4x!wires_i32>
+  %sum = garbled_circuit.add %x, %y : tensor<2x4x!wires>
+  // CHECK: %[[diff:.*]] = garbled_circuit.sub %[[sum]], %[[y]] : tensor<2x4x!wires_i32>
+  %diff = garbled_circuit.sub %sum, %y : tensor<2x4x!wires>
+  // CHECK: %[[prod:.*]] = garbled_circuit.mul %[[diff]], %[[x]] : tensor<2x4x!wires_i32>
+  %prod = garbled_circuit.mul %diff, %x : tensor<2x4x!wires>
+  // CHECK: %[[shr:.*]] = garbled_circuit.shrsi %[[prod]], 6 : tensor<2x4x!wires_i32>
+  %shr = garbled_circuit.shrsi %prod, 6 : tensor<2x4x!wires>
+  // CHECK: %[[cmp:.*]] = garbled_circuit.cmp sgt, %[[shr]], %[[y]] : tensor<2x4x!wires_i32>
+  %cmp = garbled_circuit.cmp sgt, %shr, %y : tensor<2x4x!wires>
+  // CHECK: %[[sel:.*]] = garbled_circuit.select %[[cmp]], %[[shr]], %[[y]] : tensor<2x4x!wires_i32>
+  %sel = garbled_circuit.select %cmp, %shr, %y : tensor<2x4x!wires>
+  // CHECK: return %[[sel]] : tensor<2x4x!wires_i32>
+  return %sel : tensor<2x4x!wires>
+}

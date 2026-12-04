@@ -72,7 +72,8 @@ PartitionSolution makeInfeasible(std::string message) {
 // are values and `numValues..numValues+numOps` are ops).
 std::optional<std::string> validateAndIndex(
     const PartitionProblem& problem, std::vector<ValueProducer>& producers,
-    std::vector<std::map<std::pair<SchemeId, SchemeId>, Cost>>& convTables,
+    std::vector<std::map<std::pair<SchemeId, SchemeId>, const ConversionSpec*>>&
+        convTables,
     std::vector<LinkedGroup>& groups, std::vector<int>& groupOfValue,
     std::vector<int>& topoNodes) {
   if (problem.numSchemes <= 0) {
@@ -88,6 +89,7 @@ std::optional<std::string> validateAndIndex(
 
   const int numValues = static_cast<int>(problem.values.size());
   const int numOps = static_cast<int>(problem.ops.size());
+  const int numActivations = static_cast<int>(problem.activations.size());
   producers.assign(numValues, {});
   convTables.assign(numValues, {});
 
@@ -95,10 +97,18 @@ std::optional<std::string> validateAndIndex(
     return s >= 0 && s < problem.numSchemes;
   };
   auto validValue = [&](ValueId v) { return v >= 0 && v < numValues; };
+  auto validActivation = [&](int a) { return a >= 0 && a < numActivations; };
   auto validCost = [&](const Cost& c) {
     return std::isfinite(c.bandwidth) && c.bandwidth >= 0.0 &&
-           std::isfinite(c.latency) && c.latency >= 0.0;
+           std::isfinite(c.latency) && c.latency >= 0.0 &&
+           std::isfinite(c.compute) && c.compute >= 0.0;
   };
+
+  for (int a = 0; a < numActivations; ++a) {
+    if (!validCost(problem.activations[a].cost)) {
+      return "invalid activation cost on activation " + std::to_string(a);
+    }
+  }
 
   for (ValueId v = 0; v < numValues; ++v) {
     const ValueSpec& spec = problem.values[v];
@@ -119,8 +129,14 @@ std::optional<std::string> validateAndIndex(
       if (!validCost(conv.cost)) {
         return "invalid conversion cost on value " + std::to_string(v);
       }
+      for (int a : conv.activationIds) {
+        if (!validActivation(a)) {
+          return "invalid activationId on conversion of value " +
+                 std::to_string(v);
+        }
+      }
       auto [it, inserted] = convTables[v].emplace(
-          std::make_pair(conv.fromScheme, conv.toScheme), conv.cost);
+          std::make_pair(conv.fromScheme, conv.toScheme), &conv);
       if (!inserted) {
         return "duplicate conversion spec on value " + std::to_string(v);
       }
@@ -170,6 +186,11 @@ std::optional<std::string> validateAndIndex(
       }
       if (!validCost(cand.cost)) {
         return "invalid candidate cost on op " + std::to_string(i);
+      }
+      for (int a : cand.activationIds) {
+        if (!validActivation(a)) {
+          return "invalid activationId on candidate of op " + std::to_string(i);
+        }
       }
     }
   }
@@ -302,13 +323,15 @@ double estimateMinCostStep(const PartitionProblem& problem) {
   for (const OpSpec& op : problem.ops) {
     for (size_t k = 0; k < op.candidates.size(); ++k) {
       double bwA = problem.bandwidthWeight * op.candidates[k].cost.bandwidth;
-      double latA = problem.latencyWeight * op.candidates[k].cost.latency;
+      double latA = problem.latencyWeight * (op.candidates[k].cost.latency +
+                                             op.candidates[k].cost.compute);
       consider(bwA);
       consider(latA);
       consider(bwA + latA);
       for (size_t k2 = k + 1; k2 < op.candidates.size(); ++k2) {
         double bwB = problem.bandwidthWeight * op.candidates[k2].cost.bandwidth;
-        double latB = problem.latencyWeight * op.candidates[k2].cost.latency;
+        double latB = problem.latencyWeight * (op.candidates[k2].cost.latency +
+                                               op.candidates[k2].cost.compute);
         consider(std::abs(bwA - bwB));
         consider(std::abs(latA - latB));
         consider(std::abs((bwA + latA) - (bwB + latB)));
@@ -318,11 +341,19 @@ double estimateMinCostStep(const PartitionProblem& problem) {
   for (const ValueSpec& val : problem.values) {
     for (const ConversionSpec& conv : val.conversions) {
       double bw = problem.bandwidthWeight * conv.cost.bandwidth;
-      double lat = problem.latencyWeight * conv.cost.latency;
+      double lat =
+          problem.latencyWeight * (conv.cost.latency + conv.cost.compute);
       consider(bw);
       consider(lat);
       consider(bw + lat);
     }
+  }
+  for (const ActivationSpec& act : problem.activations) {
+    double bw = problem.bandwidthWeight * act.cost.bandwidth;
+    double lat = problem.latencyWeight * (act.cost.latency + act.cost.compute);
+    consider(bw);
+    consider(lat);
+    consider(bw + lat);
   }
 
   return std::isinf(minPositive) ? 1.0 : minPositive;
@@ -333,7 +364,8 @@ double estimateMinCostStep(const PartitionProblem& problem) {
 PartitionSolution solvePartitionProblem(const PartitionProblem& problem,
                                         std::string* debugModelOut) {
   std::vector<ValueProducer> producers;
-  std::vector<std::map<std::pair<SchemeId, SchemeId>, Cost>> convTables;
+  std::vector<std::map<std::pair<SchemeId, SchemeId>, const ConversionSpec*>>
+      convTables;
   std::vector<LinkedGroup> groups;
   std::vector<int> groupOfValue;
   std::vector<int> topoNodes;
@@ -346,6 +378,7 @@ PartitionSolution solvePartitionProblem(const PartitionProblem& problem,
   const int numValues = static_cast<int>(problem.values.size());
   const int numOps = static_cast<int>(problem.ops.size());
   const int numGroups = static_cast<int>(groups.size());
+  const int numActivations = static_cast<int>(problem.activations.size());
 
   math_opt::Model model("MPCPartitionSolver");
 
@@ -460,11 +493,22 @@ PartitionSolution solvePartitionProblem(const PartitionProblem& problem,
       convVars;
 
   math_opt::LinearExpression bandwidthExpr;
+  math_opt::LinearExpression computeExpr;
+  std::vector<std::vector<math_opt::Variable>> activationTriggers(
+      numActivations);
   for (OpId i = 0; i < numOps; ++i) {
     const OpSpec& op = problem.ops[i];
     for (size_t k = 0; k < op.candidates.size(); ++k) {
       if (op.candidates[k].cost.bandwidth != 0.0) {
         bandwidthExpr += op.candidates[k].cost.bandwidth * candVars[i][k];
+      }
+      if (op.candidates[k].cost.compute != 0.0) {
+        computeExpr += op.candidates[k].cost.compute * candVars[i][k];
+      }
+      std::set<int> seenAct(op.candidates[k].activationIds.begin(),
+                            op.candidates[k].activationIds.end());
+      for (int a : seenAct) {
+        activationTriggers[a].push_back(candVars[i][k]);
       }
     }
   }
@@ -530,10 +574,41 @@ PartitionSolution solvePartitionProblem(const PartitionProblem& problem,
             convVar <= needVar,
             "conv_ub_dst_" + vName + "_" + srcName + "_to_" + dstName);
 
-        if (it->second.bandwidth != 0.0) {
-          bandwidthExpr += it->second.bandwidth * convVar;
+        if (it->second->cost.bandwidth != 0.0) {
+          bandwidthExpr += it->second->cost.bandwidth * convVar;
+        }
+        if (it->second->cost.compute != 0.0) {
+          computeExpr += it->second->cost.compute * convVar;
+        }
+        std::set<int> seenAct(it->second->activationIds.begin(),
+                              it->second->activationIds.end());
+        for (int a : seenAct) {
+          activationTriggers[a].push_back(convVar);
         }
       }
+    }
+  }
+
+  // 4b. Fixed one-time protocol activation indicators act[a] in {0, 1}.
+  for (int a = 0; a < numActivations; ++a) {
+    if (activationTriggers[a].empty()) continue;
+    const ActivationSpec& act = problem.activations[a];
+    std::string aName =
+        act.name.empty() ? ("act_" + std::to_string(a)) : ("act_" + act.name);
+    auto actVar = model.AddBinaryVariable(aName);
+    math_opt::LinearExpression sumTriggers;
+    for (size_t t = 0; t < activationTriggers[a].size(); ++t) {
+      model.AddLinearConstraint(actVar >= activationTriggers[a][t],
+                                aName + "_lb_" + std::to_string(t));
+      sumTriggers += activationTriggers[a][t];
+    }
+    model.AddLinearConstraint(actVar <= sumTriggers, aName + "_ub");
+    if (act.cost.bandwidth != 0.0) {
+      bandwidthExpr += act.cost.bandwidth * actVar;
+    }
+    double actTime = act.cost.compute + act.cost.latency;
+    if (actTime != 0.0) {
+      computeExpr += actTime * actVar;
     }
   }
 
@@ -626,7 +701,7 @@ PartitionSolution solvePartitionProblem(const PartitionProblem& problem,
           if (src == dst) continue;
           auto convIt = convVars.find(std::make_tuple(v, src, dst));
           if (convIt == convVars.end()) continue;
-          double lat = convTables[v].at({src, dst}).latency;
+          double lat = convTables[v].at({src, dst})->cost.latency;
           if (lat != 0.0) {
             convDelay += lat * convIt->second;
           }
@@ -681,10 +756,14 @@ PartitionSolution solvePartitionProblem(const PartitionProblem& problem,
     }
   }
 
-  // 6. Objective: latencyWeight * L + bandwidthWeight * B + tiny tie-breaker.
+  // 6. Objective: latencyWeight * (makespan + compute) + bandwidthWeight * B
+  // + tiny tie-breaker.
   math_opt::LinearExpression objective;
-  if (makespanVar.has_value()) {
-    objective += problem.latencyWeight * (*makespanVar);
+  if (problem.latencyWeight > 0.0) {
+    if (makespanVar.has_value()) {
+      objective += problem.latencyWeight * (*makespanVar);
+    }
+    objective += problem.latencyWeight * computeExpr;
   }
   if (problem.bandwidthWeight > 0.0) {
     objective += problem.bandwidthWeight * bandwidthExpr;
@@ -822,19 +901,37 @@ PartitionSolution solvePartitionProblem(const PartitionProblem& problem,
     sol.valueConversions[v].assign(convSets[v].begin(), convSets[v].end());
   }
 
-  // Recompute exact total bandwidth.
+  // Recompute exact total bandwidth, additive compute, and triggered
+  // activations.
   double totalBandwidth = 0.0;
+  double totalCompute = 0.0;
+  std::set<int> triggeredActSet;
   for (OpId i = 0; i < numOps; ++i) {
-    totalBandwidth +=
-        problem.ops[i].candidates[sol.opCandidate[i]].cost.bandwidth;
+    const CandidateSpec& chosen = problem.ops[i].candidates[sol.opCandidate[i]];
+    totalBandwidth += chosen.cost.bandwidth;
+    totalCompute += chosen.cost.compute;
+    triggeredActSet.insert(chosen.activationIds.begin(),
+                           chosen.activationIds.end());
   }
   for (ValueId v = 0; v < numValues; ++v) {
     SchemeId src = sol.valueNativeScheme[v];
     for (SchemeId dst : sol.valueConversions[v]) {
-      totalBandwidth += convTables[v].at({src, dst}).bandwidth;
+      const ConversionSpec* conv = convTables[v].at({src, dst});
+      totalBandwidth += conv->cost.bandwidth;
+      totalCompute += conv->cost.compute;
+      triggeredActSet.insert(conv->activationIds.begin(),
+                             conv->activationIds.end());
     }
   }
+  sol.triggeredActivations.assign(triggeredActSet.begin(),
+                                  triggeredActSet.end());
+  for (int a : sol.triggeredActivations) {
+    totalBandwidth += problem.activations[a].cost.bandwidth;
+    totalCompute += problem.activations[a].cost.compute +
+                    problem.activations[a].cost.latency;
+  }
   sol.totalBandwidth = totalBandwidth;
+  sol.totalCompute = totalCompute;
 
   // Recompute exact earliest-start schedule and makespan along topological
   // order.
@@ -855,10 +952,10 @@ PartitionSolution solvePartitionProblem(const PartitionProblem& problem,
     double base = valNativeReady[v];
     SchemeId src = sol.valueNativeScheme[v];
     if (reqScheme == src) return base;
-    return base + convTables[v].at({src, reqScheme}).latency;
+    return base + convTables[v].at({src, reqScheme})->cost.latency;
   };
 
-  double totalLatency = 0.0;
+  double totalMakespan = 0.0;
   for (int node : topoNodes) {
     if (node < numValues) {
       ValueId v = node;
@@ -871,10 +968,10 @@ PartitionSolution solvePartitionProblem(const PartitionProblem& problem,
         }
         valNativeReady[v] = ready;
       }
-      totalLatency = std::max(totalLatency, valNativeReady[v]);
+      totalMakespan = std::max(totalMakespan, valNativeReady[v]);
       if (problem.values[v].requiredOutputScheme.has_value()) {
-        totalLatency =
-            std::max(totalLatency,
+        totalMakespan =
+            std::max(totalMakespan,
                      readyTime(v, *problem.values[v].requiredOutputScheme));
       }
     } else {
@@ -888,17 +985,18 @@ PartitionSolution solvePartitionProblem(const PartitionProblem& problem,
       }
       sol.opStartTime[i] = start;
       sol.opEndTime[i] = start + cand.cost.latency;
-      totalLatency = std::max(totalLatency, sol.opEndTime[i]);
+      totalMakespan = std::max(totalMakespan, sol.opEndTime[i]);
     }
   }
   for (const ForwardEdge& edge : problem.forwardEdges) {
     if (edge.isAcyclicDependency) continue;
-    totalLatency =
-        std::max(totalLatency,
+    totalMakespan =
+        std::max(totalMakespan,
                  readyTime(edge.source, sol.valueNativeScheme[edge.target]));
   }
 
-  sol.totalLatency = totalLatency;
+  sol.totalMakespan = totalMakespan;
+  sol.totalLatency = totalMakespan + totalCompute;
   sol.objectiveValue = problem.latencyWeight * sol.totalLatency +
                        problem.bandwidthWeight * sol.totalBandwidth;
   return sol;

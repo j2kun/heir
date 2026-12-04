@@ -13,10 +13,26 @@ using SchemeId = int;
 using ValueId = int;
 using OpId = int;
 
-// Cost of executing one op implementation or one value conversion.
+// Cost of executing one op implementation, one value conversion, or one fixed
+// protocol activation.
 struct Cost {
+  // Communication bandwidth (bits), additive across all selected ops,
+  // conversions, and triggered activations.
   double bandwidth = 0.0;
+  // Critical-path interactive/round latency (us), combined via makespan across
+  // acyclic dataflow dependencies.
   double latency = 0.0;
+  // Additive local compute / setup time (us), e.g., single-core garbling or
+  // OT-extension work that accumulates across parallel gates.
+  double compute = 0.0;
+};
+
+// Fixed one-time cost charged at most once per function if ANY op candidate or
+// conversion referencing this activation is selected. Models fixed protocol
+// initialization and OT-extension batching floors (e.g., ABY's 128-OT chunk).
+struct ActivationSpec {
+  std::string name;
+  Cost cost;
 };
 
 // An allowed conversion of a value from `fromScheme` to `toScheme`.
@@ -24,6 +40,9 @@ struct ConversionSpec {
   SchemeId fromScheme = 0;
   SchemeId toScheme = 0;
   Cost cost;
+  // Indices into `PartitionProblem::activations` triggered if this conversion
+  // is taken.
+  std::vector<int> activationIds;
 };
 
 // Specification of one SSA value in the partitioning problem (an input value,
@@ -53,6 +72,9 @@ struct CandidateSpec {
   // Cost of executing this candidate (already weighted by execution
   // multiplicity when inside a loop).
   Cost cost;
+  // Indices into `PartitionProblem::activations` triggered if this candidate
+  // is selected.
+  std::vector<int> activationIds;
 };
 
 // One operation in the partitioning graph.
@@ -99,6 +121,9 @@ struct PartitionProblem {
   std::vector<std::vector<ValueId>> linkedValueGroups;
   // Control-flow forwarding edges from operand values to successor inputs.
   std::vector<ForwardEdge> forwardEdges;
+  // Optional fixed one-time activation costs triggered by candidates and
+  // conversions.
+  std::vector<ActivationSpec> activations;
   double latencyWeight = 1.0;
   double bandwidthWeight = 1.0;
 };
@@ -115,10 +140,15 @@ struct PartitionSolution {
   // For each ValueId, distinct destination schemes (different from its native
   // scheme) to which the value must be converted, sorted ascending.
   std::vector<std::vector<SchemeId>> valueConversions;
+  // Sorted indices into `PartitionProblem::activations` that were triggered.
+  std::vector<int> triggeredActivations;
 
-  // Exact (unweighted, tie-breaker excluded) total bandwidth and critical-path
-  // latency of the decoded solution.
+  // Exact (unweighted, tie-breaker excluded) total bandwidth, critical-path
+  // makespan, additive compute/setup time, and total latency
+  // (`totalMakespan + totalCompute`) of the decoded solution.
   double totalBandwidth = 0.0;
+  double totalMakespan = 0.0;
+  double totalCompute = 0.0;
   double totalLatency = 0.0;
   // latencyWeight * totalLatency + bandwidthWeight * totalBandwidth.
   double objectiveValue = 0.0;

@@ -1,6 +1,6 @@
 // RUN: heir-opt --mpc-partition %s | FileCheck %s --check-prefix=ANNOT
 // RUN: heir-opt --mpc-partition --mpc-implement-kernels %s | FileCheck %s
-// RUN: heir-opt --mpc-partition="latency-weight=10.0 bandwidth-weight=0.01" --mpc-implement-kernels %s | FileCheck %s --check-prefix=WAN
+// RUN: heir-opt --mpc-partition="round-latency=20000.0 bandwidth-weight=0.01" --mpc-implement-kernels %s | FileCheck %s --check-prefix=WAN
 
 !additive = !secret_sharing.additive<i32>
 !wires = !garbled_circuit.wires<i32>
@@ -16,13 +16,13 @@ mpc.kernel @mul_garbled(%lhs: !wires, %rhs: !wires) -> !wires {
   mpc.yield %0 : !wires
 }
 
-mpc.kernel @min_garbled(%lhs: !wires, %rhs: !wires) -> !wires for "arith.minui" {
+mpc.kernel @div_garbled(%lhs: !wires, %rhs: !wires) -> !wires for "arith.divui" {
   %c = garbled_circuit.cmp ult, %lhs, %rhs : !wires
   %m = garbled_circuit.select %c, %lhs, %rhs : !wires
   mpc.yield %m : !wires
 }
 
-mpc.kernel @min_from_ss(%lhs: !additive, %rhs: !additive) -> !wires for "arith.minui" {
+mpc.kernel @div_from_ss(%lhs: !additive, %rhs: !additive) -> !wires for "arith.divui" {
   %lw = mpc.convert %lhs : !additive to !wires
   %rw = mpc.convert %rhs : !additive to !wires
   %c = garbled_circuit.cmp ult, %lw, %rw : !wires
@@ -77,15 +77,15 @@ func.func @competing_kernel_candidates(%a: i32 {secret.secret}, %b: i32 {secret.
   return %p : i32
 }
 
-// An op not natively supported by the built-in table (arith.minui) discovers
-// competing module-level `mpc.kernel ... for "arith.minui"` kernels. With
-// fan-out on `%p`, the solver picks `@min_garbled` so both calls share one
+// An op not natively supported by the built-in table (arith.divui) discovers
+// competing module-level `mpc.kernel ... for "arith.divui"` kernels. With
+// fan-out on `%p`, the solver picks `@div_garbled` so both calls share one
 // conversion.
 // ANNOT: func.func @discovered_target_op_kernels(
 // ANNOT: %[[p:.*]] = arith.muli %{{.*}}, %{{.*}} {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
 // ANNOT-NEXT: %[[pw:.*]] = mpc.convert_scheme %[[p]] : i32 from #mpc.scheme<"secret_sharing"> to #mpc.scheme<"garbled_circuit">
-// ANNOT-NEXT: %[[m0:.*]] = arith.minui %[[pw]], %{{.*}} {mpc.kernel = #mpc.kernel<@min_garbled>} : i32
-// ANNOT-NEXT: %[[m1:.*]] = arith.minui %[[pw]], %{{.*}} {mpc.kernel = #mpc.kernel<@min_garbled>} : i32
+// ANNOT-NEXT: %[[m0:.*]] = arith.divui %[[pw]], %{{.*}} {mpc.kernel = #mpc.kernel<@div_garbled>} : i32
+// ANNOT-NEXT: %[[m1:.*]] = arith.divui %[[pw]], %{{.*}} {mpc.kernel = #mpc.kernel<@div_garbled>} : i32
 // CHECK: func.func @discovered_target_op_kernels(%[[a:.*]]: !additive_i32, %[[b:.*]]: !additive_i32, %[[c:.*]]: !wires_i32, %[[d:.*]]: !wires_i32) -> (!wires_i32, !wires_i32)
 // CHECK-NEXT: %[[p:.*]] = secret_sharing.mul %[[a]], %[[b]] : !additive_i32
 // CHECK-NEXT: %[[pw:.*]] = mpc.convert %[[p]] : !additive_i32 to !wires_i32
@@ -98,12 +98,12 @@ func.func @discovered_target_op_kernels(
     %a: i32 {secret.secret}, %b: i32 {secret.secret},
     %c: i32 {secret.secret}, %d: i32 {secret.secret}) -> (i32, i32) {
   %p = arith.muli %a, %b : i32
-  %m0 = arith.minui %p, %c : i32
-  %m1 = arith.minui %p, %d : i32
+  %m0 = arith.divui %p, %c : i32
+  %m1 = arith.divui %p, %d : i32
   return %m0, %m1 : i32, i32
 }
 
-// An op not natively supported by the pass (arith.minui) pinned explicitly to a
+// An op not natively supported by the pass (arith.divui) pinned explicitly to a
 // user-provided mpc.kernel.
 // CHECK: func.func @pinned_unsupported_op(%[[a:.*]]: !additive_i32, %[[b:.*]]: !additive_i32) -> !wires_i32
 // CHECK-NEXT: %[[p0:.*]] = secret_sharing.mul %[[a]], %[[a]] : !additive_i32
@@ -116,7 +116,7 @@ func.func @discovered_target_op_kernels(
 func.func @pinned_unsupported_op(%a: i32 {secret.secret}, %b: i32 {secret.secret}) -> i32 {
   %p0 = arith.muli %a, %a : i32
   %p1 = arith.muli %b, %b : i32
-  %m = arith.minui %p0, %p1 {mpc.kernel = #mpc.kernel<@min_garbled>} : i32
+  %m = arith.divui %p0, %p1 {mpc.kernel = #mpc.kernel<@div_garbled>} : i32
   return %m : i32
 }
 

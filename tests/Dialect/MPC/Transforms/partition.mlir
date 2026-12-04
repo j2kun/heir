@@ -1,7 +1,7 @@
 // RUN: heir-opt --mpc-partition %s | FileCheck %s --check-prefix=ANNOT
 // RUN: heir-opt --mpc-partition --mpc-partition %s | FileCheck %s --check-prefix=ANNOT
 // RUN: heir-opt --mpc-partition --mpc-implement-kernels %s | FileCheck %s
-// RUN: heir-opt --mpc-partition="latency-weight=10.0 bandwidth-weight=0.01" --mpc-implement-kernels %s | FileCheck %s --check-prefix=WAN
+// RUN: heir-opt --mpc-partition="round-latency=20000.0 bandwidth-weight=0.01" --mpc-implement-kernels %s | FileCheck %s --check-prefix=WAN
 
 // Pure arithmetic polynomial f(a, b) = a * a * b + b chooses secret sharing
 // under the default LAN model.
@@ -151,4 +151,51 @@ func.func @deep_chain(%x: i32 {secret.secret}) -> i32 {
   %m5 = arith.muli %m4, %x : i32
   %m6 = arith.muli %m5, %x : i32
   return %m6 : i32
+}
+
+// Secret multiplication by a public constant stays in secret sharing (free
+// local scaling in ABY) and inserts `mpc.assign_scheme` -> `mpc.from_public`.
+// ANNOT: func.func @mul_by_public_const(%[[x:.*]]: i32 {mpc.scheme = #mpc.scheme<"secret_sharing">, secret.secret}) -> (i32 {mpc.scheme = #mpc.scheme<"secret_sharing">})
+// ANNOT-NEXT: %[[c5:.*]] = arith.constant 5 : i32
+// ANNOT-NEXT: %[[c5_ss:.*]] = mpc.assign_scheme %[[c5]] : i32 to #mpc.scheme<"secret_sharing">
+// ANNOT-NEXT: %[[p:.*]] = arith.muli %[[x]], %[[c5_ss]] {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+// ANNOT-NEXT: return %[[p]] : i32
+// CHECK: func.func @mul_by_public_const(%[[x:.*]]: !additive_i32) -> !additive_i32
+// CHECK-NEXT: %[[c5:.*]] = arith.constant 5 : i32
+// CHECK-NEXT: %[[c5_ss:.*]] = mpc.from_public %[[c5]] : i32 -> !additive_i32
+// CHECK-NEXT: %[[p:.*]] = secret_sharing.mul %[[x]], %[[c5_ss]] : !additive_i32
+// CHECK-NEXT: return %[[p]] : !additive_i32
+func.func @mul_by_public_const(%x: i32 {secret.secret}) -> i32 {
+  %c5 = arith.constant 5 : i32
+  %p = arith.muli %x, %c5 : i32
+  return %p : i32
+}
+
+// Party-annotated 2PC entry point: preserves cleartext function signature and
+// lowers party boundaries to `mpc.input` / `mpc.reveal`.
+// ANNOT: func.func @party_io_mixed(%[[a:.*]]: i32 {mpc.party = #mpc.party<"server">, mpc.scheme = #mpc.scheme<"secret_sharing">}, %[[b:.*]]: i32 {mpc.party = #mpc.party<"client">, mpc.scheme = #mpc.scheme<"secret_sharing">}, %[[c:.*]]: i32 {mpc.party = #mpc.party<"client">, mpc.scheme = #mpc.scheme<"garbled_circuit">}) -> (i32 {mpc.party = #mpc.party<"all">, mpc.scheme = #mpc.scheme<"garbled_circuit">})
+// ANNOT-NEXT: %[[p:.*]] = arith.muli %[[a]], %[[b]] {mpc.scheme = #mpc.scheme<"secret_sharing">} : i32
+// ANNOT-NEXT: %[[pw:.*]] = mpc.convert_scheme %[[p]] : i32 from #mpc.scheme<"secret_sharing"> to #mpc.scheme<"garbled_circuit">
+// ANNOT-NEXT: %[[lt:.*]] = arith.cmpi ult, %[[pw]], %[[c]] {mpc.scheme = #mpc.scheme<"garbled_circuit">} : i32
+// ANNOT-NEXT: %[[sel:.*]] = arith.select %[[lt]], %[[pw]], %[[c]] {mpc.scheme = #mpc.scheme<"garbled_circuit">} : i32
+// ANNOT-NEXT: return %[[sel]] : i32
+// CHECK: func.func @party_io_mixed(%[[a:.*]]: i32, %[[b:.*]]: i32, %[[c:.*]]: i32) -> i32
+// CHECK-NEXT: %[[ai:.*]] = mpc.input %[[a]] : i32 -> !additive_i32 from #mpc.party<"server">
+// CHECK-NEXT: %[[bi:.*]] = mpc.input %[[b]] : i32 -> !additive_i32 from #mpc.party<"client">
+// CHECK-NEXT: %[[ci:.*]] = mpc.input %[[c]] : i32 -> !wires_i32 from #mpc.party<"client">
+// CHECK-NEXT: %[[p:.*]] = secret_sharing.mul %[[ai]], %[[bi]] : !additive_i32
+// CHECK-NEXT: %[[pw:.*]] = mpc.convert %[[p]] : !additive_i32 to !wires_i32
+// CHECK-NEXT: %[[lt:.*]] = garbled_circuit.cmp ult, %[[pw]], %[[ci]] : !wires_i32
+// CHECK-NEXT: %[[sel:.*]] = garbled_circuit.select %[[lt]], %[[pw]], %[[ci]] : !wires_i32
+// CHECK-NEXT: %[[out:.*]] = mpc.reveal %[[sel]] : !wires_i32 -> i32 to #mpc.party<"all">
+// CHECK-NEXT: return %[[out]] : i32
+func.func @party_io_mixed(
+    %a: i32 {mpc.party = #mpc.party<"server">},
+    %b: i32 {mpc.party = #mpc.party<"client">},
+    %c: i32 {mpc.party = #mpc.party<"client">})
+    -> (i32 {mpc.party = #mpc.party<"all">}) {
+  %p = arith.muli %a, %b : i32
+  %lt = arith.cmpi ult, %p, %c : i32
+  %sel = arith.select %lt, %p, %c : i32
+  return %sel : i32
 }

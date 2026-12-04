@@ -97,4 +97,31 @@ def MPC_SchemeAttr : MPC_Attr<"Scheme", "scheme"> {
   let genVerifyDecl = 1;
 }
 
+def MPC_PartyAttr : MPC_Attr<"Party", "party"> {
+  let summary = "Names an MPC party (or \"all\") for input ownership or output reveal";
+  let description = [{
+    This attribute names a participating party in an MPC protocol (for example
+    `"server"`, `"client"`, `"alice"`, `"bob"`) or `"all"` (for outputs
+    revealed to every party).
+
+    Under the name `mpc.party`, it may be attached to:
+
+    - a `func.func` argument, to identify which party supplies that private
+      input (must not be `"all"`);
+    - a `func.func` result, to identify which party (or `"all"`) learns that
+      output.
+
+    It is also used by `mpc.input` and `mpc.reveal`.
+
+    ```mlir
+    func.func @f(%a: i32 {secret.secret, mpc.party = #mpc.party<"server">})
+        -> (i32 {mpc.party = #mpc.party<"all">})
+    ```
+  }];
+
+  let parameters = (ins StringRefParameter<"MPC party name">:$party);
+  let assemblyFormat = "`<` $party `>`";
+  let genVerifyDecl = 1;
+}
+
 #endif  // LIB_DIALECT_MPC_IR_MPCATTRIBUTES_TD_

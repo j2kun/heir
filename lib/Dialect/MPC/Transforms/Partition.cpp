@@ -16,23 +16,26 @@
 #include "lib/Dialect/Secret/IR/SecretTypes.h"
 #include "lib/Dialect/SecretSharing/IR/SecretSharingDialect.h"
 #include "lib/Dialect/SecretSharing/IR/SecretSharingOps.h"
-#include "llvm/include/llvm/ADT/ArrayRef.h"             // from @llvm-project
-#include "llvm/include/llvm/ADT/DenseMap.h"             // from @llvm-project
-#include "llvm/include/llvm/ADT/STLExtras.h"            // from @llvm-project
-#include "llvm/include/llvm/ADT/SmallPtrSet.h"          // from @llvm-project
-#include "llvm/include/llvm/ADT/SmallVector.h"          // from @llvm-project
-#include "llvm/include/llvm/Support/Casting.h"          // from @llvm-project
-#include "llvm/include/llvm/Support/Debug.h"            // from @llvm-project
-#include "mlir/include/mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
-#include "mlir/include/mlir/IR/Builders.h"              // from @llvm-project
-#include "mlir/include/mlir/IR/BuiltinAttributes.h"     // from @llvm-project
-#include "mlir/include/mlir/IR/BuiltinOps.h"            // from @llvm-project
-#include "mlir/include/mlir/IR/Location.h"              // from @llvm-project
-#include "mlir/include/mlir/IR/MLIRContext.h"           // from @llvm-project
-#include "mlir/include/mlir/IR/Operation.h"             // from @llvm-project
-#include "mlir/include/mlir/IR/Region.h"                // from @llvm-project
-#include "mlir/include/mlir/IR/Types.h"                 // from @llvm-project
-#include "mlir/include/mlir/IR/Value.h"                 // from @llvm-project
+#include "llvm/include/llvm/ADT/ArrayRef.h"              // from @llvm-project
+#include "llvm/include/llvm/ADT/DenseMap.h"              // from @llvm-project
+#include "llvm/include/llvm/ADT/STLExtras.h"             // from @llvm-project
+#include "llvm/include/llvm/ADT/SmallPtrSet.h"           // from @llvm-project
+#include "llvm/include/llvm/ADT/SmallVector.h"           // from @llvm-project
+#include "llvm/include/llvm/Support/Casting.h"           // from @llvm-project
+#include "llvm/include/llvm/Support/Debug.h"             // from @llvm-project
+#include "mlir/include/mlir/Dialect/Arith/IR/Arith.h"    // from @llvm-project
+#include "mlir/include/mlir/Dialect/Func/IR/FuncOps.h"   // from @llvm-project
+#include "mlir/include/mlir/Dialect/Linalg/IR/Linalg.h"  // from @llvm-project
+#include "mlir/include/mlir/Dialect/Tensor/IR/Tensor.h"  // from @llvm-project
+#include "mlir/include/mlir/IR/Builders.h"               // from @llvm-project
+#include "mlir/include/mlir/IR/BuiltinAttributes.h"      // from @llvm-project
+#include "mlir/include/mlir/IR/BuiltinOps.h"             // from @llvm-project
+#include "mlir/include/mlir/IR/Location.h"               // from @llvm-project
+#include "mlir/include/mlir/IR/MLIRContext.h"            // from @llvm-project
+#include "mlir/include/mlir/IR/Operation.h"              // from @llvm-project
+#include "mlir/include/mlir/IR/Region.h"                 // from @llvm-project
+#include "mlir/include/mlir/IR/Types.h"                  // from @llvm-project
+#include "mlir/include/mlir/IR/Value.h"                  // from @llvm-project
 #include "mlir/include/mlir/Interfaces/ControlFlowInterfaces.h"  // from @llvm-project
 #include "mlir/include/mlir/Support/LLVM.h"           // from @llvm-project
 #include "mlir/include/mlir/Support/LogicalResult.h"  // from @llvm-project
@@ -55,16 +58,17 @@ bool isRegionBranchTerminatorOfParent(Operation* op) {
 }
 
 bool isAlreadyConcreteMPCOp(Operation* op) {
-  return isa<ConvertOp, ConvertSchemeOp, secret_sharing::AddOp,
-             secret_sharing::SubOp, secret_sharing::MulOp,
-             garbled_circuit::AddOp, garbled_circuit::SubOp,
-             garbled_circuit::MulOp, garbled_circuit::CmpOp,
-             garbled_circuit::SelectOp>(op);
+  return isa<ConvertOp, ConvertSchemeOp, AssignSchemeOp, InputOp, FromPublicOp,
+             RevealOp, secret_sharing::AddOp, secret_sharing::SubOp,
+             secret_sharing::MulOp, garbled_circuit::AddOp,
+             garbled_circuit::SubOp, garbled_circuit::MulOp,
+             garbled_circuit::CmpOp, garbled_circuit::SelectOp,
+             garbled_circuit::ShrSIOp>(op);
 }
 
 Value emitConversion(OpBuilder& b, Location loc, Value srcVal, Scheme srcScheme,
                      Scheme dstScheme) {
-  if (isa<MPCTypeInterface>(srcVal.getType())) {
+  if (isMPCType(srcVal.getType())) {
     Type dstType =
         getTypeForScheme(unwrapCleartextType(srcVal.getType()), dstScheme);
     return ConvertOp::create(b, loc, dstType, srcVal).getOutput();
@@ -107,6 +111,9 @@ LogicalResult annotateFunction(func::FuncOp funcOp,
       if (assign.operandSchemes[m].has_value()) {
         recordDemand(operand, *assign.operandSchemes[m], op);
       }
+    }
+    for (const auto& [capCanon, needScheme] : assign.capturedValueSchemes) {
+      recordDemand(capCanon, needScheme, op);
     }
   }
   funcOp.walk([&](Operation* op) {
@@ -203,6 +210,25 @@ LogicalResult annotateFunction(func::FuncOp funcOp,
     return outerValueMap.lookup({canon, static_cast<int>(scheme)});
   };
 
+  DenseMap<std::pair<Value, int>, Value> publicAssignedMap;
+  auto getOrCreatePublicAssigned = [&](Value pubVal, Scheme targetScheme,
+                                       Location loc) -> Value {
+    auto key = std::make_pair(pubVal, static_cast<int>(targetScheme));
+    if (Value existing = publicAssignedMap.lookup(key)) return existing;
+    OpBuilder::InsertionGuard guard(b);
+    if (Operation* defOp = pubVal.getDefiningOp()) {
+      b.setInsertionPointAfter(defOp);
+    } else {
+      auto blockArg = cast<BlockArgument>(pubVal);
+      b.setInsertionPointToStart(blockArg.getOwner());
+    }
+    Value assigned =
+        AssignSchemeOp::create(b, loc, pubVal, getSchemeAttr(ctx, targetScheme))
+            .getOutput();
+    publicAssignedMap[key] = assigned;
+    return assigned;
+  };
+
   // 1. Annotate secret function arguments and insert any entry conversions.
   b.setInsertionPointToStart(&funcOp.front());
   for (auto [idx, arg] : llvm::enumerate(funcOp.getArguments())) {
@@ -210,7 +236,7 @@ LogicalResult annotateFunction(func::FuncOp funcOp,
     if (schemeIt == partition.valueNativeScheme.end()) continue;
 
     Scheme nativeScheme = schemeIt->second;
-    if (!isa<MPCTypeInterface>(arg.getType())) {
+    if (!isMPCType(arg.getType())) {
       funcOp.setArgAttr(idx, MPCDialect::kSchemeAttrName,
                         getSchemeAttr(ctx, nativeScheme));
     }
@@ -383,7 +409,13 @@ LogicalResult annotateFunction(func::FuncOp funcOp,
           if (targetIt == partition.valueNativeScheme.end()) continue;
           Scheme targetScheme = targetIt->second;
           Value canonSrc = partition.getCanonicalValue(operand->get());
-          Value mappedSrc = lookupInScope(canonSrc, targetScheme, activeMap);
+          Value mappedSrc;
+          if (partition.valueNativeScheme.contains(canonSrc)) {
+            mappedSrc = lookupInScope(canonSrc, targetScheme, activeMap);
+          } else {
+            mappedSrc = getOrCreatePublicAssigned(
+                operand->get(), targetScheme, operand->getOwner()->getLoc());
+          }
           if (!mappedSrc) {
             return operand->getOwner()->emitOpError()
                    << "internal error: missing converted forwarding operand #"
@@ -417,7 +449,7 @@ LogicalResult annotateFunction(func::FuncOp funcOp,
           if (mappedRet != retVal) {
             returnOp.setOperand(resIdx, mappedRet);
           }
-          if (!isa<MPCTypeInterface>(funcOp.getResultTypes()[resIdx])) {
+          if (!isMPCType(funcOp.getResultTypes()[resIdx])) {
             funcOp.setResultAttr(resIdx, MPCDialect::kSchemeAttrName,
                                  getSchemeAttr(ctx, targetScheme));
           }
@@ -432,14 +464,92 @@ LogicalResult annotateFunction(func::FuncOp funcOp,
       for (auto [m, operand] : llvm::enumerate(op->getOperands())) {
         if (!assign.operandSchemes[m].has_value()) continue;
         Value canon = partition.getCanonicalValue(operand);
-        Value mapped =
-            lookupInScope(canon, *assign.operandSchemes[m], activeMap);
+        Value mapped;
+        if (partition.valueNativeScheme.contains(canon)) {
+          mapped = lookupInScope(canon, *assign.operandSchemes[m], activeMap);
+        } else {
+          mapped = getOrCreatePublicAssigned(operand, *assign.operandSchemes[m],
+                                             op->getLoc());
+        }
         if (!mapped) {
           return op->emitOpError()
                  << "internal error: missing converted operand #" << m;
         }
         if (mapped != operand) {
           op->setOperand(m, mapped);
+        }
+      }
+
+      if (!assign.selectedKernel && assign.scheme.has_value()) {
+        Scheme targetScheme = *assign.scheme;
+        if (auto padOp = dyn_cast<tensor::PadOp>(op)) {
+          auto padYield =
+              cast<tensor::YieldOp>(padOp.getRegion().front().getTerminator());
+          Value padVal = padYield.getValue();
+          Value canon = partition.getCanonicalValue(padVal);
+          Value mapped;
+          auto capIt = assign.capturedValueSchemes.find(canon);
+          if (capIt != assign.capturedValueSchemes.end()) {
+            mapped = lookupInScope(canon, capIt->second, activeMap);
+          } else if (!isMPCType(padVal.getType()) &&
+                     !isa_and_nonnull<AssignSchemeOp>(padVal.getDefiningOp())) {
+            mapped =
+                getOrCreatePublicAssigned(padVal, targetScheme, padOp.getLoc());
+          }
+          if (mapped && mapped != padVal) {
+            padYield.getValueMutable().set(mapped);
+          }
+        } else if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op)) {
+          // Only rewrite captured values / body-local public constants inside
+          // `linalg.generic` (named linalg ops have self-contained regions that
+          // reference only block arguments).
+          if (isa<linalg::GenericOp>(op)) {
+            Block* linalgBody = linalgOp.getBlock();
+            SmallVector<Operation*> bodyOps;
+            for (Operation& bodyOp : *linalgBody) {
+              bodyOps.push_back(&bodyOp);
+            }
+            for (Operation* bodyOp : bodyOps) {
+              if (isa<arith::ConstantOp, linalg::IndexOp, AssignSchemeOp,
+                      FromPublicOp>(bodyOp)) {
+                continue;
+              }
+              for (OpOperand& opd : bodyOp->getOpOperands()) {
+                if (isa<arith::ShRSIOp>(bodyOp) && opd.getOperandNumber() == 1)
+                  continue;
+                Value val = opd.get();
+                if (isa<IndexType>(val.getType()) || isMPCType(val.getType()) ||
+                    isa_and_nonnull<AssignSchemeOp>(val.getDefiningOp())) {
+                  continue;
+                }
+                if (auto ba = dyn_cast<BlockArgument>(val)) {
+                  if (ba.getOwner() == linalgBody) continue;
+                }
+                Operation* defOp = val.getDefiningOp();
+                bool definedInBody = defOp && defOp->getBlock() == linalgBody;
+                if (definedInBody && !isa<arith::ConstantOp>(defOp)) {
+                  continue;
+                }
+                Value canon = partition.getCanonicalValue(val);
+                Value mapped;
+                auto capIt = assign.capturedValueSchemes.find(canon);
+                if (capIt != assign.capturedValueSchemes.end()) {
+                  mapped = lookupInScope(canon, capIt->second, activeMap);
+                  if (!mapped) {
+                    return op->emitOpError()
+                           << "internal error: missing converted captured "
+                              "operand inside linalg.generic";
+                  }
+                } else {
+                  mapped = getOrCreatePublicAssigned(val, targetScheme,
+                                                     bodyOp->getLoc());
+                }
+                if (mapped != val) {
+                  opd.set(mapped);
+                }
+              }
+            }
+          }
         }
       }
 
@@ -482,6 +592,8 @@ struct MPCPartition : impl::MPCPartitionBase<MPCPartition> {
     options.bandwidthWeight = bandwidthWeight;
     options.roundLatency = roundLatency;
     options.andGateLatency = andGateLatency;
+    options.arithMulComputeLatency = arithMulComputeLatency;
+    options.enableActivationCosts = enableActivationCosts;
     options.securityParameter = securityParameter;
     options.unknownLoopIterations = unknownLoopIterations;
 

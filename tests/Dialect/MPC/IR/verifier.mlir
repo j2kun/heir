@@ -13,7 +13,7 @@ func.func @convert_changes_cleartext_type(%x: !secret_sharing.additive<i32>) -> 
 // -----
 
 func.func @convert_from_cleartext(%x: i32) -> !garbled_circuit.wires<i32> {
-  // expected-error@+1 {{'mpc.convert' op operand #0 must be MPCTypeInterface instance, but got 'i32'}}
+  // expected-error@+1 {{'mpc.convert' op operand #0 must be MPCTypeInterface instance or ranked tensor of MPCTypeInterface instance values, but got 'i32'}}
   %0 = mpc.convert %x : i32 to !garbled_circuit.wires<i32>
   return %0 : !garbled_circuit.wires<i32>
 }
@@ -21,7 +21,7 @@ func.func @convert_from_cleartext(%x: i32) -> !garbled_circuit.wires<i32> {
 // -----
 
 func.func @convert_to_cleartext(%x: !garbled_circuit.wires<i32>) -> i32 {
-  // expected-error@+1 {{'mpc.convert' op result #0 must be MPCTypeInterface instance, but got 'i32'}}
+  // expected-error@+1 {{'mpc.convert' op result #0 must be MPCTypeInterface instance or ranked tensor of MPCTypeInterface instance values, but got 'i32'}}
   %0 = mpc.convert %x : !garbled_circuit.wires<i32> to i32
   return %0 : i32
 }
@@ -259,4 +259,100 @@ func.func @bad_result_scheme_attr(%a: i32) -> (i32 {mpc.scheme = "secret_sharing
 // expected-error@+1 {{'mpc.kernel' op target_op must not be empty}}
 mpc.kernel @empty_target(%lhs: !secret_sharing.additive<i32>) -> !secret_sharing.additive<i32> for "" {
   mpc.yield %lhs : !secret_sharing.additive<i32>
+}
+
+// -----
+
+//===----------------------------------------------------------------------===//
+// mpc.party, mpc.assign_scheme, mpc.input, mpc.from_public, mpc.reveal
+//===----------------------------------------------------------------------===//
+
+// expected-error@+1 {{mpc.party name must not be empty}}
+func.func @empty_party_name(%a: i32 {mpc.party = #mpc.party<"">}) -> i32 {
+  return %a : i32
+}
+
+// -----
+
+// expected-error@+1 {{'func.func' op does not allow 'mpc.party' = #mpc.party<"all"> on an input argument (omit the attribute for public inputs)}}
+func.func @all_party_on_arg(%a: i32 {mpc.party = #mpc.party<"all">}) -> i32 {
+  return %a : i32
+}
+
+// -----
+
+// expected-error@+1 {{'func.func' op expects the 'mpc.party' argument attribute to be of the form #mpc.party<"...">, but found "server"}}
+func.func @bad_arg_party_attr(%a: i32 {mpc.party = "server"}) -> i32 {
+  return %a : i32
+}
+
+// -----
+
+// expected-error@+1 {{'func.func' op expects the 'mpc.party' result attribute to be of the form #mpc.party<"...">, but found "all"}}
+func.func @bad_result_party_attr(%a: i32) -> (i32 {mpc.party = "all"}) {
+  return %a : i32
+}
+
+// -----
+
+func.func @assign_scheme_on_mpc_type(%x: !secret_sharing.additive<i32>) -> !secret_sharing.additive<i32> {
+  // expected-error@+1 {{'mpc.assign_scheme' op operates on non-MPC types, but got '!secret_sharing.additive<i32>'}}
+  %0 = mpc.assign_scheme %x : !secret_sharing.additive<i32> to #mpc.scheme<"secret_sharing">
+  return %0 : !secret_sharing.additive<i32>
+}
+
+// -----
+
+func.func @input_from_all(%x: i32) -> !secret_sharing.additive<i32> {
+  // expected-error@+1 {{'mpc.input' op party must name a single owning party, not '"all"' (use 'mpc.from_public' for public values)}}
+  %0 = mpc.input %x : i32 -> !secret_sharing.additive<i32> from #mpc.party<"all">
+  return %0 : !secret_sharing.additive<i32>
+}
+
+// -----
+
+func.func @input_type_mismatch(%x: i16) -> !secret_sharing.additive<i32> {
+  // expected-error@+1 {{'mpc.input' op requires output cleartext type 'i32' to match input type 'i16'}}
+  %0 = mpc.input %x : i16 -> !secret_sharing.additive<i32> from #mpc.party<"server">
+  return %0 : !secret_sharing.additive<i32>
+}
+
+// -----
+
+func.func @from_public_type_mismatch(%x: i16) -> !garbled_circuit.wires<i32> {
+  // expected-error@+1 {{'mpc.from_public' op requires output cleartext type 'i32' to match input type 'i16'}}
+  %0 = mpc.from_public %x : i16 -> !garbled_circuit.wires<i32>
+  return %0 : !garbled_circuit.wires<i32>
+}
+
+// -----
+
+func.func @reveal_type_mismatch(%x: !garbled_circuit.wires<i32>) -> i16 {
+  // expected-error@+1 {{'mpc.reveal' op requires output type 'i16' to match input cleartext type 'i32'}}
+  %0 = mpc.reveal %x : !garbled_circuit.wires<i32> -> i16 to #mpc.party<"all">
+  return %0 : i16
+}
+
+// -----
+
+func.func @tensor_convert_shape_mismatch(%x: tensor<2x4x!secret_sharing.additive<i32>>) -> tensor<4x2x!garbled_circuit.wires<i32>> {
+  // expected-error@+1 {{'mpc.convert' op requires input and output to represent the same cleartext type}}
+  %0 = mpc.convert %x : tensor<2x4x!secret_sharing.additive<i32>> to tensor<4x2x!garbled_circuit.wires<i32>>
+  return %0 : tensor<4x2x!garbled_circuit.wires<i32>>
+}
+
+// -----
+
+func.func @tensor_input_shape_mismatch(%x: tensor<2x4xi32>) -> tensor<8x!secret_sharing.additive<i32>> {
+  // expected-error@+1 {{'mpc.input' op requires output cleartext type 'tensor<8xi32>' to match input type 'tensor<2x4xi32>'}}
+  %0 = mpc.input %x : tensor<2x4xi32> -> tensor<8x!secret_sharing.additive<i32>> from #mpc.party<"server">
+  return %0 : tensor<8x!secret_sharing.additive<i32>>
+}
+
+// -----
+
+func.func @tensor_assign_scheme_on_mpc(%x: tensor<4x!secret_sharing.additive<i32>>) -> tensor<4x!secret_sharing.additive<i32>> {
+  // expected-error@+1 {{'mpc.assign_scheme' op operates on non-MPC types}}
+  %0 = mpc.assign_scheme %x : tensor<4x!secret_sharing.additive<i32>> to #mpc.scheme<"secret_sharing">
+  return %0 : tensor<4x!secret_sharing.additive<i32>>
 }
